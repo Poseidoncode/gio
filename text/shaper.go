@@ -471,6 +471,37 @@ func (l *Shaper) layoutParagraph(params Parameters, asStr string) document {
 	return lines
 }
 
+// LineMetrics describes how a line of text is positioned relative to the lines
+// around it.
+type LineMetrics struct {
+	// X is the offset of the line caused by its alignment. It is included in
+	// the positions of the glyphs of the line.
+	X fixed.Int26_6
+	// Width is the width of the line, for use with [Alignment.Align].
+	Width fixed.Int26_6
+	// Height is the distance in pixels from the baseline of the previous line,
+	// if any, to the baseline of the line.
+	Height int
+	// Direction is the dominant direction of the line.
+	Direction system.TextDirection
+}
+
+// LineMetrics returns the metrics of a line of the text most recently laid out,
+// counting from zero. It returns false if there is no such line. The empty line
+// after a newline that ends the text is not counted.
+func (l *Shaper) LineMetrics(line int) (LineMetrics, bool) {
+	if line < 0 || line >= len(l.txt.lines) {
+		return LineMetrics{}, false
+	}
+	ln := l.txt.lines[line]
+	return LineMetrics{
+		X:         l.txt.alignment.Align(ln.direction, ln.width, l.txt.alignWidth),
+		Width:     ln.width,
+		Height:    ln.lineHeight.Round(),
+		Direction: ln.direction,
+	}, true
+}
+
 // NextGlyph returns the next glyph from the most recent shaping operation, if
 // any. If there are no more glyphs, ok will be false.
 func (l *Shaper) NextGlyph() (_ Glyph, ok bool) {

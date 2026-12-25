@@ -1064,11 +1064,11 @@ func TestEditorSelect(t *testing.T) {
 	gtx.Execute(key.FocusCmd{Tag: tEditor})
 	tEditor.Layout(gtx, tShaper, tFont, tFontSize, op.CallOp{}, op.CallOp{})
 
-	index := tEditor.text.index
+	index := &tEditor.text.index
 
-	firstLineGlyphs := index.lines[0].glyphs
+	firstLineGlyphs := index.line(0).glyphs
 	firstLine := lines[:firstLineGlyphs]
-	yOffFirstLineCenter := index.lines[0].yOff / 2
+	yOffFirstLineCenter := index.line(0).yOff / 2
 
 	tEditor.ClearSelection()
 	tEditor.text.MoveCoord(image.Pt(100, yOffFirstLineCenter))
@@ -1079,17 +1079,17 @@ func TestEditorSelect(t *testing.T) {
 		t.Errorf("TestEditorSelect : Expected %q, got %q", firstLine, got)
 	}
 
-	yOffSecondLineCenter := (index.lines[1].yOff-index.lines[0].yOff)/2 + index.lines[0].yOff
+	yOffSecondLineCenter := (index.line(1).yOff-index.line(0).yOff)/2 + index.line(0).yOff
 	tEditor.text.MoveCoord(image.Pt(100, yOffSecondLineCenter))
 
-	secondLineGlyphs := index.lines[1].glyphs
+	secondLineGlyphs := index.line(1).glyphs
 	firstTwoLines := lines[:firstLineGlyphs+secondLineGlyphs]
 	if got := tEditor.SelectedText(); got != firstTwoLines {
 		t.Errorf("TestEditorSelect : Expected %q, got %q", firstTwoLines, got)
 	}
 
 	tEditor.Layout(gtx, tShaper, tFont, tFontSize, op.CallOp{}, op.CallOp{})
-	firstLineEnd := index.lines[0].width.Round()
+	firstLineEnd := index.line(0).width.Round()
 	firstRegionMaxWidth := tEditor.text.regions[0].Bounds.Max.X
 	if firstRegionMaxWidth != firstLineEnd {
 		t.Errorf("Selection paint should contain last character")

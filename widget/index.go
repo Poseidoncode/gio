@@ -102,21 +102,6 @@ type combinedPos struct {
 	towardOrigin bool
 }
 
-// incrementPosition returns the next position after pos (if any). Pos _must_ be
-// an unmodified position acquired from one of the closest* methods. If eof is
-// true, there was no next position.
-func (g *glyphIndex) incrementPosition(pos combinedPos) (next combinedPos, eof bool) {
-	candidate, index := g.closestToRune(pos.runes)
-	for candidate != pos && index+1 < len(g.positions) {
-		index++
-		candidate = g.positions[index]
-	}
-	if index+1 < len(g.positions) {
-		return g.positions[index+1], false
-	}
-	return candidate, true
-}
-
 func (g *glyphIndex) insertPosition(pos combinedPos) {
 	lastIdx := len(g.positions) - 1
 	if lastIdx >= 0 {
@@ -252,98 +237,11 @@ func (g *glyphIndex) closestToRune(runeIdx int) (combinedPos, int) {
 	return g.positions[i], i
 }
 
-func (g *glyphIndex) closestToLineCol(lineCol screenPos) combinedPos {
-	n := len(g.positions)
-	if n == 0 {
-		return combinedPos{}
-	}
-	i := sort.Search(n, func(i int) bool {
-		pos := g.positions[i]
-		return pos.lineCol.line > lineCol.line || (pos.lineCol.line == lineCol.line && pos.lineCol.col >= lineCol.col)
-	})
-	notFound := i == n
-	if notFound {
-		return g.positions[n-1]
-	}
-	pos := g.positions[i]
-	foundInNextLine := pos.lineCol.line > lineCol.line
-	if foundInNextLine && i > 0 {
-		prior := g.positions[i-1]
-		prior.x = g.lines[lineCol.line].getLineEnd()
-		return prior
-	}
-	return pos
-}
-
-func (g *glyphIndex) atStartOfLine(pos combinedPos) bool {
-	if pos.runes == 0 {
-		return true
-	}
-	prevRuneIndex := pos.runes - 1
-	lineOfPrevRune := g.positions[prevRuneIndex].lineCol.line
-	return lineOfPrevRune < pos.lineCol.line
-}
-
-func (g *glyphIndex) atEndOfLine(pos combinedPos) bool {
-	if pos.runes == g.positions[len(g.positions)-1].runes {
-		return true
-	}
-	next := pos.runes + 1
-	hasNext := next < len(g.positions)
-	return hasNext && g.positions[next].lineCol.line > pos.lineCol.line
-}
-
 func dist(a, b fixed.Int26_6) fixed.Int26_6 {
 	if a > b {
 		return a - b
 	}
 	return b - a
-}
-
-func (g *glyphIndex) closestToXY(x fixed.Int26_6, y int) (pos combinedPos, atEndOfLine bool) {
-	if len(g.positions) == 0 {
-		return combinedPos{}, false
-	}
-	i := sort.Search(len(g.positions), func(i int) bool {
-		pos := g.positions[i]
-		return pos.y+pos.descent.Round() >= y
-	})
-	// If no position was greater than the provided Y, the text is too
-	// short. Return either the last position or (if there are no
-	// positions) the zero position.
-	if i == len(g.positions) {
-		return g.positions[i-1], false
-	}
-	first := g.positions[i]
-	// Find the best X coordinate.
-	closest := i
-	closestDist := dist(first.x, x)
-	line := first.lineCol.line
-	// NOTE(whereswaldon): there isn't a simple way to accelerate this. Bidi text means that the x coordinates
-	// for positions have no fixed relationship. In the future, we can consider sorting the positions
-	// on a line by their x coordinate and caching that. It'll be a one-time O(nlogn) per line, but
-	// subsequent uses of this function for that line become O(logn). Right now it's always O(n).
-	for i := i + 1; i < len(g.positions) && g.positions[i].lineCol.line == line; i++ {
-		candidate := g.positions[i]
-		distance := dist(candidate.x, x)
-		// If we are *really* close to the current position candidate, just choose it.
-		if distance.Round() == 0 {
-			return g.positions[i], false
-		}
-		if distance < closestDist {
-			closestDist = distance
-			closest = i
-		}
-	}
-	next := closest + 1
-	hasNext := next < len(g.positions)
-	if hasNext && g.atEndOfLine(g.positions[closest]) {
-		distance := dist(g.lines[line].getLineEnd(), x)
-		if distance < closestDist {
-			return g.positions[next], true
-		}
-	}
-	return g.positions[closest], false
 }
 
 // makeRegion creates a text-aligned rectangle from start to end. The vertical
@@ -373,97 +271,6 @@ type Region struct {
 	// Baseline is the quantity of vertical pixels between the baseline and
 	// the bottom of bounds.
 	Baseline int
-}
-
-// locate returns highlight regions covering the glyphs that represent the runes in
-// [startRune,endRune). If the rects parameter is non-nil, locate will use it to
-// return results instead of allocating, provided that there is enough capacity.
-// The returned regions have their Bounds specified relative to the provided
-// viewport.
-func (g *glyphIndex) locate(viewport image.Rectangle, startRune, endRune int, rects []Region) []Region {
-	if startRune > endRune {
-		startRune, endRune = endRune, startRune
-	}
-	rects = rects[:0]
-	caretStart, _ := g.closestToRune(startRune)
-	caretEnd, _ := g.closestToRune(endRune)
-
-	for lineIdx := caretStart.lineCol.line; lineIdx < len(g.lines); lineIdx++ {
-		if lineIdx > caretEnd.lineCol.line {
-			break
-		}
-		pos := g.closestToLineCol(screenPos{line: lineIdx})
-		if int(pos.y)+pos.descent.Ceil() < viewport.Min.Y {
-			continue
-		}
-		if int(pos.y)-pos.ascent.Ceil() > viewport.Max.Y {
-			break
-		}
-		line := g.lines[lineIdx]
-		if lineIdx > caretStart.lineCol.line && lineIdx < caretEnd.lineCol.line {
-			startX := line.xOff
-			endX := startX + line.width
-			// The entire line is selected.
-			rects = append(rects, makeRegion(line, pos.y, startX, endX))
-			continue
-		}
-		selectionStart := caretStart
-		selectionEnd := caretEnd
-		if lineIdx != caretStart.lineCol.line {
-			// This line does not contain the beginning of the selection.
-			selectionStart = g.closestToLineCol(screenPos{line: lineIdx})
-		}
-		if lineIdx != caretEnd.lineCol.line {
-			// This line does not contain the end of the selection.
-			selectionEnd = g.closestToLineCol(screenPos{line: lineIdx, col: math.MaxInt})
-		}
-
-		var (
-			startX, endX fixed.Int26_6
-			eof          bool
-		)
-	lineLoop:
-		for !eof {
-			startX = selectionStart.x
-			if selectionStart.runIndex == selectionEnd.runIndex {
-				// Commit selection.
-				endX = selectionEnd.x
-				rects = append(rects, makeRegion(line, pos.y, startX, endX))
-				break
-			} else {
-				currentDirection := selectionStart.towardOrigin
-				previous := selectionStart
-			runLoop:
-				for !eof {
-					// Increment the start position until the next logical run.
-					for startRun := selectionStart.runIndex; selectionStart.runIndex == startRun; {
-						previous = selectionStart
-						selectionStart, eof = g.incrementPosition(selectionStart)
-						if eof {
-							endX = selectionStart.x
-							rects = append(rects, makeRegion(line, pos.y, startX, endX))
-							break runLoop
-						}
-					}
-					if selectionStart.towardOrigin != currentDirection {
-						endX = previous.x
-						rects = append(rects, makeRegion(line, pos.y, startX, endX))
-						break
-					}
-					if selectionStart.runIndex == selectionEnd.runIndex {
-						// Commit selection.
-						endX = selectionEnd.x
-						rects = append(rects, makeRegion(line, pos.y, startX, endX))
-						break lineLoop
-					}
-				}
-			}
-		}
-	}
-	for i := range rects {
-		rects[i].Bounds = rects[i].Bounds.Sub(viewport.Min)
-	}
-	return rects
 }
 
 // graphemeReader segments paragraphs of text into grapheme clusters.

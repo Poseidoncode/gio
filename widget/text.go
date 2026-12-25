@@ -1,12 +1,9 @@
 package widget
 
 import (
-	"bufio"
 	"image"
 	"io"
 	"math"
-	"slices"
-	"sort"
 	"unicode"
 	"unicode/utf8"
 
@@ -73,22 +70,14 @@ type textView struct {
 	shaper     *text.Shaper
 	seekCursor int64
 	rr         textSource
-	maskReader maskReader
-	// graphemes tracks the indices of grapheme cluster boundaries within rr.
-	graphemes []int
-	// paragraphReader is used to populate graphemes.
-	paragraphReader graphemeReader
-	lastMask        rune
-	viewSize        image.Point
-	valid           bool
-	version         uint64
-	regions         []Region
-	dims            layout.Dimensions
+	lastMask   rune
+	viewSize   image.Point
+	valid      bool
+	version    uint64
+	regions    []Region
+	dims       layout.Dimensions
 
-	// offIndex is an index of rune index to byte offsets.
-	offIndex []offEntry
-
-	index glyphIndex
+	index textIndex
 
 	caret struct {
 		// xoff is the offset to the current position when moving between lines.
@@ -338,16 +327,9 @@ func (e *textView) PaintText(gtx layout.Context, material op.CallOp) {
 		material: material,
 	}
 
-	startGlyph := 0
-	for _, line := range e.index.lines {
-		if line.descent.Ceil()+line.yOff >= viewport.Min.Y {
-			break
-		}
-		startGlyph += line.glyphs
-	}
 	var glyphs [32]text.Glyph
 	line := glyphs[:0]
-	for _, g := range e.index.glyphs[startGlyph:] {
+	for g := range e.index.glyphsFrom(e.index.lineAtY(viewport.Min.Y)) {
 		var ok bool
 		if line, ok = it.paintGlyph(gtx, e.shaper, g, line); !ok {
 			break
@@ -431,8 +413,8 @@ func (e *textView) Text(buf []byte) []byte {
 func (e *textView) ScrollBounds() image.Rectangle {
 	var b image.Rectangle
 	if e.SingleLine {
-		if len(e.index.lines) > 0 {
-			line := e.index.lines[0]
+		if e.index.lineCount() > 0 {
+			line := e.index.line(0)
 			b.Min.X = min(line.xOff.Floor(), 0)
 		}
 		b.Max.X = e.dims.Size.X + b.Min.X - e.viewSize.X
@@ -482,46 +464,13 @@ func (e *textView) MoveCoord(pos image.Point) {
 // Truncated returns whether the text in the textView is currently
 // truncated due to a restriction on the number of lines.
 func (e *textView) Truncated() bool {
-	return e.index.truncated
+	return e.index.isTruncated()
 }
 
 func (e *textView) layoutText(lt *text.Shaper) {
-	e.Seek(0, io.SeekStart)
-	var r io.Reader = e
-	if e.Mask != 0 {
-		e.maskReader.Reset(e, e.Mask)
-		r = &e.maskReader
-	}
-	e.index.reset()
-	it := textIterator{viewport: image.Rectangle{Max: image.Point{X: math.MaxInt, Y: math.MaxInt}}}
-	if lt != nil {
-		lt.Layout(e.params, r)
-		for {
-			g, ok := lt.NextGlyph()
-			if !it.processGlyph(g, ok) {
-				break
-			}
-			e.index.Glyph(g)
-		}
-	} else {
-		// Make a fake glyph for every rune in the reader.
-		b := bufio.NewReader(r)
-		for _, _, err := b.ReadRune(); err != io.EOF; _, _, err = b.ReadRune() {
-			g := text.Glyph{Runes: 1, Flags: text.FlagClusterBreak}
-			_ = it.processGlyph(g, true)
-			e.index.Glyph(g)
-		}
-	}
-	e.paragraphReader.SetSource(e.rr)
-	e.graphemes = e.graphemes[:0]
-	for g := e.paragraphReader.Graphemes(); len(g) > 0; g = e.paragraphReader.Graphemes() {
-		if len(e.graphemes) > 0 && g[0] == e.graphemes[len(e.graphemes)-1] {
-			g = g[1:]
-		}
-		e.graphemes = append(e.graphemes, g...)
-	}
-	dims := layout.Dimensions{Size: it.bounds.Size()}
-	dims.Baseline = dims.Size.Y - it.baseline
+	e.index.layout(lt, e.params, e.Mask, e.rr)
+	dims := layout.Dimensions{Size: e.index.bounds.Size()}
+	dims.Baseline = dims.Size.Y - e.index.baseline()
 	e.dims = dims
 }
 
@@ -538,42 +487,14 @@ func (e *textView) CaretCoords() f32.Point {
 	return f32.Pt(float32(pos.x)/64-float32(e.scrollOff.X), float32(pos.y-e.scrollOff.Y))
 }
 
-// indexRune returns the latest rune index and byte offset no later than r.
-func (e *textView) indexRune(r int) offEntry {
-	// Initialize index.
-	if len(e.offIndex) == 0 {
-		e.offIndex = append(e.offIndex, offEntry{})
-	}
-	i := sort.Search(len(e.offIndex), func(i int) bool {
-		entry := e.offIndex[i]
-		return entry.runes >= r
-	})
-	// Return the entry guaranteed to be less than or equal to r.
-	if i > 0 {
-		i--
-	}
-	return e.offIndex[i]
-}
-
 // runeOffset returns the byte offset into e.rr of the r'th rune.
 // r must be a valid rune index, usually returned by closestPosition.
 func (e *textView) runeOffset(r int) int {
-	const runesPerIndexEntry = 50
-	entry := e.indexRune(r)
-	lastEntry := e.offIndex[len(e.offIndex)-1].runes
-	for entry.runes < r {
-		if entry.runes > lastEntry && entry.runes%runesPerIndexEntry == runesPerIndexEntry-1 {
-			e.offIndex = append(e.offIndex, entry)
-		}
-		_, s, _ := e.ReadRuneAt(int64(entry.bytes))
-		entry.bytes += s
-		entry.runes++
-	}
-	return entry.bytes
+	e.makeValid()
+	return e.index.byteOffset(r)
 }
 
 func (e *textView) invalidate() {
-	e.offIndex = e.offIndex[:0]
 	e.valid = false
 	e.version++
 }
@@ -623,14 +544,8 @@ func (e *textView) MovePages(pages int, selAct selectionAction) {
 // moveByGraphemes returns the rune index resulting from moving the
 // specified number of grapheme clusters from startRuneidx.
 func (e *textView) moveByGraphemes(startRuneidx, graphemes int) int {
-	if len(e.graphemes) == 0 {
-		return startRuneidx
-	}
-	startGraphemeIdx, _ := slices.BinarySearch(e.graphemes, startRuneidx)
-	startGraphemeIdx = max(startGraphemeIdx+graphemes, 0)
-	startGraphemeIdx = min(startGraphemeIdx, len(e.graphemes)-1)
-	startRuneIdx := e.graphemes[startGraphemeIdx]
-	return e.closestToRune(startRuneIdx).runes
+	e.makeValid()
+	return e.closestToRune(e.index.moveByGraphemes(startRuneidx, graphemes)).runes
 }
 
 // clampCursorToGraphemes ensures that the final start/end positions of
