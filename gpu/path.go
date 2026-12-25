@@ -384,6 +384,12 @@ func (p *pather) cover(mat materialType, isFBO bool, col f32color.RGBA, col1, co
 }
 
 func (c *coverer) cover(mat materialType, isFBO bool, col f32color.RGBA, col1, col2 f32color.RGBA, scale, off f32.Point, uvTrans f32.Affine2D, coverScale, coverOff f32.Point) {
+	c.coverVerts(mat, isFBO, col, col1, col2, scale, off, uvTrans, coverScale, coverOff, 0, 4)
+}
+
+// coverVerts is like cover, but draws count vertices starting at first
+// from the bound vertex buffer.
+func (c *coverer) coverVerts(mat materialType, isFBO bool, col f32color.RGBA, col1, col2 f32color.RGBA, scale, off f32.Point, uvTrans f32.Affine2D, coverScale, coverOff f32.Point, first, count int) {
 	var uniforms *coverUniforms
 	switch mat {
 	case materialColor:
@@ -414,7 +420,7 @@ func (c *coverer) cover(mat materialType, isFBO bool, col f32color.RGBA, col1, c
 		fboIdx = 1
 	}
 	c.pipelines[fboIdx][mat].UploadUniforms(c.ctx)
-	c.ctx.DrawArrays(0, 4)
+	c.ctx.DrawArrays(first, count)
 }
 
 func init() {

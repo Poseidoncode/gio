@@ -66,6 +66,7 @@ type renderer struct {
 	intersections packer
 	layers        packer
 	layerFBOs     fboSet
+	batch         batcher
 }
 
 type drawOps struct {
@@ -74,15 +75,18 @@ type drawOps struct {
 	transStack   []f32.Affine2D
 	layers       []opacityLayer
 	opacityStack []int
-	vertCache    []byte
-	viewport     image.Point
-	clear        bool
-	clearColor   f32color.RGBA
-	imageOps     []imageOp
-	pathOps      []*pathOp
-	pathOpCache  []pathOp
-	qs           quadSplitter
-	pathCache    *opCache
+	// opacityPush records for every pushed opacity whether it made a
+	// layer. An opacity of 1 changes nothing and makes none.
+	opacityPush []bool
+	vertCache   []byte
+	viewport    image.Point
+	clear       bool
+	clearColor  f32color.RGBA
+	imageOps    []imageOp
+	pathOps     []*pathOp
+	pathOpCache []pathOp
+	qs          quadSplitter
+	pathCache   *opCache
 }
 
 type opacityLayer struct {
@@ -399,6 +403,7 @@ func (g *gpu) frame(target RenderTarget) error {
 	viewport := g.renderer.blitter.viewport
 	defFBO := g.ctx.BeginFrame(target, g.drawOps.clear, viewport)
 	defer g.ctx.EndFrame()
+	g.renderer.batch.beginFrame()
 	g.drawOps.buildPaths(g.ctx)
 	for _, img := range g.drawOps.imageOps {
 		expandPathOp(img.path, img.clip)
@@ -415,6 +420,9 @@ func (g *gpu) frame(target RenderTarget) error {
 	g.renderer.prepareDrawOps(g.drawOps.imageOps)
 	g.drawOps.layers = g.renderer.packLayers(g.drawOps.layers)
 	g.renderer.drawLayers(g.drawOps.layers, g.drawOps.imageOps)
+	if batchDraws {
+		g.renderer.prepareBatch(false, image.Point{}, g.renderer.blitter.viewport, g.drawOps.imageOps)
+	}
 	d := driver.LoadDesc{
 		ClearColor: g.drawOps.clearColor,
 	}
@@ -424,7 +432,11 @@ func (g *gpu) frame(target RenderTarget) error {
 	}
 	g.ctx.BeginRenderPass(defFBO, d)
 	g.ctx.Viewport(0, 0, viewport.X, viewport.Y)
-	g.renderer.drawOps(false, image.Point{}, g.renderer.blitter.viewport, g.drawOps.imageOps)
+	if batchDraws {
+		g.renderer.drawBatched(false, image.Point{}, g.renderer.blitter.viewport, g.drawOps.imageOps)
+	} else {
+		g.renderer.drawOps(false, image.Point{}, g.renderer.blitter.viewport, g.drawOps.imageOps)
+	}
 	g.coverTimer.end()
 	g.ctx.EndRenderPass()
 	g.cleanupTimer.begin()
@@ -518,6 +530,7 @@ func (r *renderer) release() {
 	r.pather.release()
 	r.blitter.release()
 	r.layerFBOs.delete(r.ctx, 0)
+	r.batch.release()
 }
 
 func newBlitter(ctx driver.Device) *blitter {
@@ -703,8 +716,12 @@ func (r *renderer) intersect(ops []imageOp) {
 	if len(r.intersections.sizes) == 0 {
 		return
 	}
-	fbo := -1
 	r.pather.stenciler.beginIntersect(r.intersections.sizes)
+	if batchDraws {
+		r.intersectBatched(ops)
+		return
+	}
+	fbo := -1
 	for _, img := range ops {
 		if img.clipType != clipTypeIntersection {
 			continue
@@ -895,6 +912,7 @@ func (d *drawOps) reset(viewport image.Point) {
 	d.transStack = d.transStack[:0]
 	d.layers = d.layers[:0]
 	d.opacityStack = d.opacityStack[:0]
+	d.opacityPush = d.opacityPush[:0]
 }
 
 func (d *drawOps) collect(root *op.Ops, viewport image.Point) {
@@ -996,6 +1014,12 @@ loop:
 
 		case ops.TypePushOpacity:
 			opacity := ops.DecodeOpacity(encOp.Data)
+			d.opacityPush = append(d.opacityPush, opacity < 1)
+			if opacity >= 1 {
+				// Drawing into a layer only to copy it back unchanged
+				// costs a render pass and a texture.
+				break
+			}
 			parent := -1
 			depth := len(d.opacityStack)
 			if depth > 0 {
@@ -1010,6 +1034,12 @@ loop:
 			})
 			d.opacityStack = append(d.opacityStack, lidx)
 		case ops.TypePopOpacity:
+			np := len(d.opacityPush)
+			layer := d.opacityPush[np-1]
+			d.opacityPush = d.opacityPush[:np-1]
+			if !layer {
+				break
+			}
 			n := len(d.opacityStack)
 			idx := d.opacityStack[n-1]
 			d.layers[idx].opEnd = len(d.imageOps)
@@ -1237,48 +1267,59 @@ func (r *renderer) drawOps(isFBO bool, opOff, viewport image.Point, ops []imageO
 	for i := 0; i < len(ops); i++ {
 		img := ops[i]
 		i += img.layerOps
-		m := img.material
-		switch m.material {
-		case materialTexture:
-			r.ctx.BindTexture(0, m.tex)
-		}
-		drc := img.clip.Add(opOff)
-
-		scale, off := clipSpaceTransform(drc, viewport)
-		var fbo FBO
-		fboIdx := 0
-		if isFBO {
-			fboIdx = 1
-		}
-		switch img.clipType {
-		case clipTypeNone:
-			p := r.blitter.pipelines[fboIdx][m.material]
-			r.ctx.BindPipeline(p.pipeline)
-			r.ctx.BindVertexBuffer(r.blitter.quadVerts, 0)
-			r.blitter.blit(m.material, isFBO, m.color, m.color1, m.color2, scale, off, m.opacity, m.uvTrans)
-			continue
-		case clipTypePath:
-			fbo = r.pather.stenciler.cover(img.place.Idx)
-		case clipTypeIntersection:
-			fbo = r.pather.stenciler.intersections.fbos[img.place.Idx]
-		}
-		if coverTex != fbo.tex {
-			coverTex = fbo.tex
-			r.ctx.BindTexture(1, coverTex)
-		}
-		uv := image.Rectangle{
-			Min: img.place.Pos,
-			Max: img.place.Pos.Add(drc.Size()),
-		}
-		coverScale, coverOff := texSpaceTransform(f32.FRect(uv), fbo.size)
-		p := r.pather.coverer.pipelines[fboIdx][m.material]
-		r.ctx.BindPipeline(p.pipeline)
-		r.ctx.BindVertexBuffer(r.blitter.quadVerts, 0)
-		r.pather.cover(m.material, isFBO, m.color, m.color1, m.color2, scale, off, m.uvTrans, coverScale, coverOff)
+		r.drawOp(isFBO, opOff, viewport, img, &coverTex)
 	}
 }
 
+// drawOp draws a single operation with its own uniforms.
+func (r *renderer) drawOp(isFBO bool, opOff, viewport image.Point, img imageOp, coverTex *driver.Texture) {
+	m := img.material
+	switch m.material {
+	case materialTexture:
+		r.ctx.BindTexture(0, m.tex)
+	}
+	drc := img.clip.Add(opOff)
+
+	scale, off := clipSpaceTransform(drc, viewport)
+	var fbo FBO
+	fboIdx := 0
+	if isFBO {
+		fboIdx = 1
+	}
+	switch img.clipType {
+	case clipTypeNone:
+		p := r.blitter.pipelines[fboIdx][m.material]
+		r.ctx.BindPipeline(p.pipeline)
+		r.ctx.BindVertexBuffer(r.blitter.quadVerts, 0)
+		r.blitter.blit(m.material, isFBO, m.color, m.color1, m.color2, scale, off, m.opacity, m.uvTrans)
+		return
+	case clipTypePath:
+		fbo = r.pather.stenciler.cover(img.place.Idx)
+	case clipTypeIntersection:
+		fbo = r.pather.stenciler.intersections.fbos[img.place.Idx]
+	}
+	if *coverTex != fbo.tex {
+		*coverTex = fbo.tex
+		r.ctx.BindTexture(1, *coverTex)
+	}
+	uv := image.Rectangle{
+		Min: img.place.Pos,
+		Max: img.place.Pos.Add(drc.Size()),
+	}
+	coverScale, coverOff := texSpaceTransform(f32.FRect(uv), fbo.size)
+	p := r.pather.coverer.pipelines[fboIdx][m.material]
+	r.ctx.BindPipeline(p.pipeline)
+	r.ctx.BindVertexBuffer(r.blitter.quadVerts, 0)
+	r.pather.cover(m.material, isFBO, m.color, m.color1, m.color2, scale, off, m.uvTrans, coverScale, coverOff)
+}
+
 func (b *blitter) blit(mat materialType, fbo bool, col f32color.RGBA, col1, col2 f32color.RGBA, scale, off f32.Point, opacity float32, uvTrans f32.Affine2D) {
+	b.blitVerts(mat, fbo, col, col1, col2, scale, off, opacity, uvTrans, 0, 4)
+}
+
+// blitVerts is like blit, but draws count vertices starting at first from
+// the bound vertex buffer.
+func (b *blitter) blitVerts(mat materialType, fbo bool, col f32color.RGBA, col1, col2 f32color.RGBA, scale, off f32.Point, opacity float32, uvTrans f32.Affine2D, first, count int) {
 	fboIdx := 0
 	if fbo {
 		fboIdx = 1
@@ -1311,7 +1352,7 @@ func (b *blitter) blit(mat materialType, fbo bool, col f32color.RGBA, col1, col2
 	uniforms.opacity = opacity
 	uniforms.transform = [4]float32{scale.X, scale.Y, off.X, off.Y}
 	p.UploadUniforms(b.ctx)
-	b.ctx.DrawArrays(0, 4)
+	b.ctx.DrawArrays(first, count)
 }
 
 // newUniformBuffer creates a new GPU uniform buffer backed by the
