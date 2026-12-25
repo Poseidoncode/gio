@@ -128,6 +128,9 @@ func (w *x11Window) window() (uintptr, int, int) {
 func (w *x11Window) SetAnimating(anim bool) { w.animating = anim }
 
 func (w *x11Window) ReadClipboard() {
+	// Forget an earlier paste in parts that never completed.
+	w.clipboard.reading = false
+	w.clipboard.incoming = nil
 	xproto.DeleteProperty(w.conn, w.xw, w.atoms.clipboardContent)
 	xproto.ConvertSelection(w.conn, w.xw, w.atoms.clipboard, w.atoms.utf8string, w.atoms.clipboardContent, xproto.TimeCurrentTime)
 }
@@ -355,9 +358,6 @@ func (w *x11Window) close() {
 		Type:   w.atoms.protocols,
 		Data:   xproto.ClientMessageDataUnionData32New([]uint32{uint32(w.atoms.evDelWindow), 0, 0, 0, 0}),
 	}
-	w.ibus.Stop()
-	w.fcitx.Stop()
-	w.fcitx = nil
 	xproto.SendEvent(w.conn, false, w.xw, xproto.EventMaskNoEvent, string(ev.Bytes()))
 }
 
@@ -434,15 +434,7 @@ func (w *x11Window) dispatch() {
 		w.w.Invalidate()
 	default:
 	}
-dispatchFnsLoop:
-	for {
-		select {
-		case fn := <-w.dispatchFns:
-			fn()
-		default:
-			break dispatchFnsLoop
-		}
-	}
+	w.runDispatchFns()
 	syn := w.handlePending()
 	if w.closed {
 		return
@@ -865,17 +857,21 @@ func (w *x11Window) keysym(code xproto.Keycode, state uint16) uint32 {
 func (w *x11Window) key(code xproto.Keycode, state uint16, ks key.State, t xproto.Timestamp) {
 	w.mods = state
 	sym := w.keysym(code, state)
+	handled := false
 	if w.fcitx != nil {
 		// Fcitx takes X keycodes, and wants releases too.
-		if w.fcitx.ProcessKey(sym, uint32(code), uint32(state), ks == key.Release, uint32(t)) {
-			if ks == key.Press {
-				w.updateIMECursor()
-			}
-			return
-		}
-	} else if ks == key.Press && w.ibus.ProcessKey(sym, uint32(code)-8, uint32(state)) {
+		handled = w.fcitx.ProcessKey(sym, uint32(code), uint32(state), ks == key.Release, uint32(t))
+	} else if ks == key.Press {
 		// IBus takes evdev keycodes, which are X keycodes minus 8.
-		w.updateIMECursor()
+		handled = w.ibus.ProcessKey(sym, uint32(code)-8, uint32(state))
+	}
+	// Text that the input method committed for this key comes before the
+	// key itself.
+	w.runDispatchFns()
+	if handled {
+		if ks == key.Press {
+			w.updateIMECursor()
+		}
 		return
 	}
 	w.keySym(sym, state, ks)
@@ -950,6 +946,18 @@ func (w *x11Window) updateIMECursor() {
 	}
 	w.ibus.SetCursorLocation(pos)
 	w.fcitx.SetCursorLocation(pos)
+}
+
+// runDispatchFns runs the functions queued by Run and by input methods.
+func (w *x11Window) runDispatchFns() {
+	for {
+		select {
+		case fn := <-w.dispatchFns:
+			fn()
+		default:
+			return
+		}
+	}
 }
 
 type ibusEventHandler x11Window

@@ -311,7 +311,15 @@ func windowProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr
 		pid := getPointerIDwParam(wParam)
 		pi, err := windows.GetPointerInfo(uint32(pid))
 		if err != nil {
-			panic(err)
+			// The pointer is already gone, such as when its device was
+			// disconnected. Don't leave it pressed.
+			if msg == windows.WM_POINTERUP {
+				windows.ReleaseCapture()
+			}
+			if msg == windows.WM_POINTERUP || msg == windows.WM_POINTERCAPTURECHANGED {
+				w.ProcessEvent(pointer.Event{Kind: pointer.Cancel})
+			}
+			break
 		}
 		switch msg {
 		case windows.WM_POINTERDOWN:
@@ -680,10 +688,9 @@ func coordsFromlParam(lParam uintptr) (int, int) {
 
 func (w *window) scrollEvent(wParam, lParam uintptr, horizontal bool, kmods key.Modifiers) {
 	pid := getPointerIDwParam(wParam)
-	pi, err := windows.GetPointerInfo(uint32(pid))
-	if err != nil {
-		panic(err)
-	}
+	// The information is only used for the buttons; without it, scroll as
+	// if none are pressed.
+	pi, _ := windows.GetPointerInfo(uint32(pid))
 
 	x, y := coordsFromlParam(lParam)
 	// The WM_MOUSEWHEEL coordinates are in screen coordinates, in contrast

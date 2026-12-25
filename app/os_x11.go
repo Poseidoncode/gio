@@ -165,6 +165,9 @@ func (w *x11Window) SetAnimating(anim bool) {
 }
 
 func (w *x11Window) ReadClipboard() {
+	// Forget an earlier paste in parts that never completed.
+	w.readingIncr = false
+	w.incoming = nil
 	C.XDeleteProperty(w.x, w.xw, w.atoms.clipboardContent)
 	C.XConvertSelection(w.x, w.atoms.clipboard, w.atoms.utf8string, w.atoms.clipboardContent, w.xw, C.CurrentTime)
 }
@@ -368,9 +371,6 @@ func (w *x11Window) close() {
 	arr := (*[5]C.long)(unsafe.Pointer(&ev.data))
 	arr[0] = C.long(w.atoms.evDelWindow)
 	arr[1] = C.CurrentTime
-	w.ibus.Stop()
-	w.fcitx.Stop()
-	w.fcitx = nil
 	C.XSendEvent(w.x, w.xw, C.False, C.NoEventMask, &xev)
 }
 
@@ -488,15 +488,7 @@ func (w *x11Window) dispatch() {
 	default:
 	}
 
-dispatchFnsLoop:
-	for {
-		select {
-		case fn := <-w.dispatchFns:
-			fn()
-		default:
-			break dispatchFnsLoop
-		}
-	}
+	w.runDispatchFns()
 
 	xfd := C.XConnectionNumber(w.x)
 
@@ -634,15 +626,17 @@ func (h *x11EventHandler) handleEvents() bool {
 			if w.fcitx != nil {
 				// Fcitx takes X keycodes, and wants releases too.
 				handledByIME = w.fcitx.ProcessKey(sym, uint32(kevt.keycode), uint32(kevt.state), ks == key.Release, uint32(kevt.time))
-				if handledByIME && ks == key.Press {
-					w.fcitx.SetCursorLocation(w.imeCursorRect())
-				}
 			} else if _type == C.KeyPress {
 				// IBus takes evdev keycodes, which are X keycodes minus 8.
 				handledByIME = w.ibus.ProcessKey(sym, uint32(kevt.keycode)-8, uint32(kevt.state))
-				if handledByIME {
-					w.ibus.SetCursorLocation(w.imeCursorRect())
-				}
+			}
+			// Text that the input method committed for this key comes
+			// before the key itself.
+			w.runDispatchFns()
+			if handledByIME && ks == key.Press {
+				pos := w.imeCursorRect()
+				w.fcitx.SetCursorLocation(pos)
+				w.ibus.SetCursorLocation(pos)
 			}
 			if !handledByIME {
 				for _, e := range events {
@@ -1099,6 +1093,18 @@ func (w *x11Window) imeCursorRect() image.Rectangle {
 	var childReturn C.Window
 	C.XTranslateCoordinates(w.x, w.xw, root, 0, 0, &dstX, &dstY, &childReturn)
 	return pos.Add(image.Pt(int(dstX), int(dstY)))
+}
+
+// runDispatchFns runs the functions queued by Run and by input methods.
+func (w *x11Window) runDispatchFns() {
+	for {
+		select {
+		case fn := <-w.dispatchFns:
+			fn()
+		default:
+			return
+		}
+	}
 }
 
 type ibusEventHandler x11Window

@@ -17,11 +17,11 @@ type loopGoroutine struct {
 	id atomic.Int64
 }
 
-// enter records the calling goroutine as the event loop's.
+// enter records the calling goroutine as the event loop's. The program may
+// move the loop to another goroutine between events, so it is called for
+// every event.
 func (l *loopGoroutine) enter() {
-	if l.id.Load() == 0 {
-		l.id.Store(goroutineID())
-	}
+	l.id.Store(goroutineID())
 }
 
 // onLoop reports whether the caller is the event loop's goroutine, or the

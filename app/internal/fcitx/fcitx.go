@@ -49,6 +49,7 @@ type Fcitx struct {
 	h    EventHandler
 
 	mu      sync.Mutex
+	path    dbus.ObjectPath
 	preedit bool
 }
 
@@ -73,15 +74,22 @@ func Wanted() bool {
 // Start connects to Fcitx 5 on the session bus. It returns nil if Fcitx
 // is not running.
 func Start(program string, h EventHandler) *Fcitx {
-	conn, err := dbus.ConnectSessionBus()
+	f := &Fcitx{h: h}
+	conn, err := dbus.ConnectSessionBus(dbus.WithSignalHandler((*signalHandler)(f)))
 	if err != nil {
 		logf("fcitx: session bus: %v", err)
 		return nil
 	}
-	f := &Fcitx{conn: conn, h: h}
+	return f.start(conn, program)
+}
+
+// start creates the input context. It returns nil and closes the
+// connection if that fails.
+func (f *Fcitx) start(conn *dbus.Conn, program string) *Fcitx {
+	f.conn = conn
 	var path dbus.ObjectPath
 	var uuid []byte
-	err = conn.Object(service, imPath).Call(imIface+".CreateInputContext", 0,
+	err := conn.Object(service, imPath).Call(imIface+".CreateInputContext", 0,
 		[]struct{ Key, Value string }{{"program", program}}).Store(&path, &uuid)
 	if err != nil {
 		logf("fcitx: CreateInputContext: %v", err)
@@ -89,6 +97,9 @@ func Start(program string, h EventHandler) *Fcitx {
 		return nil
 	}
 	f.ic = conn.Object(service, path)
+	f.mu.Lock()
+	f.path = path
+	f.mu.Unlock()
 	if err := f.ic.Call(contextIface+".SetCapability", 0, uint64(capPreedit|capFormattedPreedit)).Err; err != nil {
 		logf("fcitx: SetCapability: %v", err)
 		conn.Close()
@@ -99,64 +110,68 @@ func Start(program string, h EventHandler) *Fcitx {
 		conn.Close()
 		return nil
 	}
-	signals := make(chan *dbus.Signal, 32)
-	conn.Signal(signals)
-	go f.listen(signals, path)
 	return f
 }
 
-func (f *Fcitx) listen(signals chan *dbus.Signal, path dbus.ObjectPath) {
-	for s := range signals {
-		if s.Path != path {
-			continue
+// signalHandler handles signals on the goroutine that reads the
+// connection. The text that Fcitx commits while it processes a key has
+// therefore been passed on when ProcessKey returns.
+type signalHandler Fcitx
+
+func (sh *signalHandler) DeliverSignal(iface, name string, s *dbus.Signal) {
+	f := (*Fcitx)(sh)
+	f.mu.Lock()
+	path := f.path
+	f.mu.Unlock()
+	if path == "" || s.Path != path {
+		return
+	}
+	switch s.Name {
+	case contextIface + ".CommitString":
+		if len(s.Body) < 1 {
+			return
 		}
-		switch s.Name {
-		case contextIface + ".CommitString":
-			if len(s.Body) < 1 {
-				continue
-			}
-			text, _ := s.Body[0].(string)
-			f.mu.Lock()
-			f.preedit = false
-			f.mu.Unlock()
-			f.h.Event(text, key.Range{Start: -1, End: -1}, true, false)
-		case contextIface + ".UpdateFormattedPreedit":
-			if len(s.Body) < 2 {
-				continue
-			}
-			var text strings.Builder
-			if parts, ok := s.Body[0].([][]any); ok {
-				for _, p := range parts {
-					if len(p) > 0 {
-						t, _ := p[0].(string)
-						text.WriteString(t)
-					}
+		text, _ := s.Body[0].(string)
+		f.mu.Lock()
+		f.preedit = false
+		f.mu.Unlock()
+		f.h.Event(text, key.Range{Start: -1, End: -1}, true, false)
+	case contextIface + ".UpdateFormattedPreedit":
+		if len(s.Body) < 2 {
+			return
+		}
+		var text strings.Builder
+		if parts, ok := s.Body[0].([][]any); ok {
+			for _, p := range parts {
+				if len(p) > 0 {
+					t, _ := p[0].(string)
+					text.WriteString(t)
 				}
 			}
-			cursor, _ := s.Body[1].(int32)
-			str := text.String()
-			f.mu.Lock()
-			was := f.preedit
-			f.preedit = str != ""
-			f.mu.Unlock()
-			if str == "" && !was {
-				continue
-			}
-			sel := key.Range{Start: -1, End: -1}
-			if c := int(cursor); c >= 0 && c <= len(str) {
-				n := utf8.RuneCountInString(str[:c])
-				sel = key.Range{Start: n, End: n}
-			}
-			f.h.Event(str, sel, str != "", true)
-		case contextIface + ".ForwardKey":
-			if len(s.Body) < 3 {
-				continue
-			}
-			sym, _ := s.Body[0].(uint32)
-			state, _ := s.Body[1].(uint32)
-			release, _ := s.Body[2].(bool)
-			f.h.ForwardKey(sym, state, release)
 		}
+		cursor, _ := s.Body[1].(int32)
+		str := text.String()
+		f.mu.Lock()
+		was := f.preedit
+		f.preedit = str != ""
+		f.mu.Unlock()
+		if str == "" && !was {
+			return
+		}
+		sel := key.Range{Start: -1, End: -1}
+		if c := int(cursor); c >= 0 && c <= len(str) {
+			n := utf8.RuneCountInString(str[:c])
+			sel = key.Range{Start: n, End: n}
+		}
+		f.h.Event(str, sel, str != "", true)
+	case contextIface + ".ForwardKey":
+		if len(s.Body) < 3 {
+			return
+		}
+		sym, _ := s.Body[0].(uint32)
+		state, _ := s.Body[1].(uint32)
+		release, _ := s.Body[2].(bool)
+		f.h.ForwardKey(sym, state, release)
 	}
 }
 
