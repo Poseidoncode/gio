@@ -7,6 +7,7 @@ import (
 	"image"
 	"io"
 	"math"
+	"slices"
 	"sort"
 
 	"gioui.org/text"
@@ -509,6 +510,25 @@ func (p *graphemeReader) next() ([]rune, bool) {
 	return p.paragraph, err == nil
 }
 
+// mayJoin reports whether r may be in the same grapheme cluster as a rune next
+// to it. It returns false only for ranges of common runes known to be clusters
+// of their own when next to each other.
+func mayJoin(r rune) bool {
+	switch {
+	case r < 0x300: // Latin, before the combining marks.
+		return r == '\r' // Joins a following newline.
+	case 0x2010 <= r && r <= 0x2027, // Dashes, quotes, ellipsis.
+		0x3001 <= r && r <= 0x3029, // CJK punctuation.
+		0x3041 <= r && r <= 0x3096, // Hiragana.
+		0x309b <= r && r <= 0x30ff, // Katakana.
+		0x3400 <= r && r <= 0x4dbf, // CJK ideographs, extension A.
+		0x4e00 <= r && r <= 0x9fff, // CJK ideographs.
+		0xff01 <= r && r <= 0xff9d: // Fullwidth and halfwidth forms.
+		return false
+	}
+	return true
+}
+
 // Graphemes will return the next paragraph's grapheme cluster boundaries,
 // if any. If it returns an empty slice, there is no more data (all paragraphs
 // have been segmented).
@@ -518,6 +538,15 @@ func (p *graphemeReader) Graphemes() []int {
 	p.paragraph, more = p.next()
 	if len(p.paragraph) == 0 && !more {
 		return nil
+	}
+	if !slices.ContainsFunc(p.paragraph, mayJoin) {
+		// Every rune is a cluster. Segmenting is slow, and editors do it for
+		// the entire text after every change.
+		for i := range len(p.paragraph) + 1 {
+			p.graphemes = append(p.graphemes, p.runeOffset+i)
+		}
+		p.runeOffset += len(p.paragraph)
+		return p.graphemes
 	}
 	p.Segmenter.Init(p.paragraph)
 	iter := p.Segmenter.GraphemeIterator()

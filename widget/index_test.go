@@ -5,7 +5,10 @@ import (
 	"image"
 	"image/png"
 	"io"
+	"math/rand"
 	"os"
+	"slices"
+	"strings"
 	"testing"
 
 	nsareg "eliasnaur.com/font/noto/sans/arabic/regular"
@@ -15,6 +18,7 @@ import (
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/text"
+	"github.com/go-text/typesetting/segmenter"
 	"golang.org/x/image/font/gofont/goregular"
 	"golang.org/x/image/math/fixed"
 )
@@ -896,4 +900,42 @@ func BenchmarkGraphemeReaderGraphemes(b *testing.B) {
 			}
 		})
 	}
+}
+
+// TestGraphemesFastPath checks that text segmented without the segmenter has the
+// boundaries that the segmenter finds.
+func TestGraphemesFastPath(t *testing.T) {
+	var simple []rune
+	for r := rune(0); r <= 0xffff; r++ {
+		if !mayJoin(r) && r != '\n' {
+			simple = append(simple, r)
+		}
+	}
+	segment := func(s []rune) []int {
+		var seg segmenter.Segmenter
+		seg.Init(s)
+		bounds := []int{0}
+		for iter := seg.GraphemeIterator(); iter.Next(); {
+			g := iter.Grapheme()
+			bounds = append(bounds, g.Offset+len(g.Text))
+		}
+		return bounds
+	}
+	check := func(s []rune) {
+		t.Helper()
+		var p graphemeReader
+		p.SetSource(strings.NewReader(string(s)))
+		if got, want := p.Graphemes(), segment(s); !slices.Equal(got, want) {
+			t.Fatalf("%.20q...: got %d boundaries, expected %d", string(s), len(got), len(want))
+		}
+	}
+	check(simple)
+	rng := rand.New(rand.NewSource(1))
+	for range 100 {
+		rng.Shuffle(len(simple), func(i, j int) { simple[i], simple[j] = simple[j], simple[i] })
+		check(simple)
+	}
+	check([]rune("a\n"))
+	check([]rune("e\u0301a\r\n"))
+	check([]rune("か\u3099 👨\u200d👩 한국"))
 }

@@ -9,6 +9,7 @@ import (
 	"io"
 	"math/rand"
 	"reflect"
+	"strings"
 	"testing"
 	"testing/quick"
 	"time"
@@ -1371,4 +1372,196 @@ func textWidth(e *Editor, lineNum, colStart, colEnd int) float32 {
 func textBaseline(e *Editor, lineNum int) float32 {
 	start := e.text.closestToLineCol(lineNum, 0)
 	return float32(start.y)
+}
+
+// newTestEditor returns a function that lays out e in a new frame.
+func newTestEditor(e *Editor) (layout.Context, *input.Router, func()) {
+	r := new(input.Router)
+	gtx := layout.Context{
+		Ops:         new(op.Ops),
+		Constraints: layout.Exact(image.Pt(500, 500)),
+		Locale:      english,
+		Source:      r.Source(),
+	}
+	shaper := text.NewShaper(text.NoSystemFonts(), text.WithCollection(gofont.Collection()))
+	return gtx, r, func() {
+		gtx.Ops.Reset()
+		e.Layout(gtx, shaper, font.Font{}, unit.Sp(10), op.CallOp{}, op.CallOp{})
+		r.Frame(gtx.Ops)
+	}
+}
+
+// TestEditorDeleteWordClusters checks that deleting a word counts runes, not
+// grapheme clusters.
+func TestEditorDeleteWordClusters(t *testing.T) {
+	e := new(Editor)
+	_, _, frame := newTestEditor(e)
+	for _, word := range []string{"cafe", "cafe\u0301", "e\u0301e\u0301e\u0301"} {
+		s := "one two " + word
+		e.SetText(s)
+		frame()
+		e.SetCaret(e.Len(), e.Len())
+		e.deleteWord(-1)
+		if got := e.Text(); got != "one two " {
+			t.Errorf("deleting the last word of %q gave %q", s, got)
+		}
+		e.SetText(word + " two")
+		frame()
+		e.SetCaret(0, 0)
+		e.deleteWord(1)
+		if got := e.Text(); got != " two" {
+			t.Errorf("deleting the first word of %q gave %q", word+" two", got)
+		}
+	}
+}
+
+// TestEditorNoopHistory checks that a deletion of nothing keeps the redo history.
+func TestEditorNoopHistory(t *testing.T) {
+	e := new(Editor)
+	_, _, frame := newTestEditor(e)
+	frame()
+	e.Insert("a")
+	e.undo()
+	e.Delete(-1)
+	if _, ok := e.redo(); !ok || e.Text() != "a" {
+		t.Errorf("redo after deleting nothing: %v, text %q", ok, e.Text())
+	}
+}
+
+// TestEditorHistoryLimit checks that the undo history is limited, and that undo
+// and redo work after dropping old modifications.
+func TestEditorHistoryLimit(t *testing.T) {
+	check := func(e *Editor) {
+		t.Helper()
+		size := 0
+		for _, m := range e.history {
+			size += m.size()
+		}
+		if size != e.historySize {
+			t.Errorf("history size is %d, expected %d", e.historySize, size)
+		}
+	}
+	// Add modifications directly, because editing a long text is slow.
+	e := new(Editor)
+	e.Insert(strings.Repeat("a", maxHistory+10))
+	e.history, e.historySize, e.nextHistoryIdx = nil, 0, 0
+	for i := range maxHistory + 10 {
+		e.addHistory(modification{StartRune: i, ApplyContent: "a"})
+	}
+	if n := len(e.history); n != maxHistory {
+		t.Errorf("history has %d modifications, expected %d", n, maxHistory)
+	}
+	if start := e.history[0].StartRune; start != 10 {
+		t.Errorf("the oldest modification is %d, expected 10", start)
+	}
+	check(e)
+	for range 3 {
+		e.undo()
+	}
+	e.redo()
+	if got, want := e.Len(), maxHistory+8; got != want {
+		t.Errorf("%d runes after undo and redo, expected %d", got, want)
+	}
+	e.Insert("b")
+	if got, want := len(e.history), maxHistory-1; got != want {
+		t.Errorf("history has %d modifications after replacing undone ones, expected %d", got, want)
+	}
+	check(e)
+
+	e = new(Editor)
+	for range 3 {
+		e.addHistory(modification{ApplyContent: strings.Repeat("a", maxHistorySize/2)})
+	}
+	if n := len(e.history); n != 2 {
+		t.Errorf("history has %d large modifications, expected 2", n)
+	}
+	check(e)
+}
+
+// TestEditorWordKeys checks the keys that move by or delete words.
+func TestEditorWordKeys(t *testing.T) {
+	press := func(name key.Name, mods key.Modifiers) (string, int) {
+		e := new(Editor)
+		gtx, r, frame := newTestEditor(e)
+		e.SetText("hello world again")
+		gtx.Execute(key.FocusCmd{Tag: e})
+		frame()
+		frame()
+		e.SetCaret(6, 6)
+		r.Queue(key.Event{Name: name, Modifiers: mods, State: key.Press})
+		frame()
+		caret, _ := e.Selection()
+		return e.Text(), caret
+	}
+	for _, mods := range []key.Modifiers{key.ModCtrl, key.ModShortcutAlt} {
+		if _, caret := press(key.NameRightArrow, mods); caret != 11 {
+			t.Errorf("%v+Right moved the caret to %d, expected 11", mods, caret)
+		}
+		if _, caret := press(key.NameLeftArrow, mods); caret != 0 {
+			t.Errorf("%v+Left moved the caret to %d, expected 0", mods, caret)
+		}
+	}
+	if s, _ := press(key.NameDeleteBackward, key.ModShortcutAlt); s != "world again" {
+		t.Errorf("deleting the previous word gave %q", s)
+	}
+	if s, _ := press(key.NameDeleteForward, key.ModShortcutAlt); s != "hello  again" {
+		t.Errorf("deleting the next word gave %q", s)
+	}
+}
+
+// TestEditorMaskCopy checks that masked text can't be copied or cut.
+func TestEditorMaskCopy(t *testing.T) {
+	for _, mask := range []rune{0, '*'} {
+		for _, name := range []key.Name{"C", "X"} {
+			e := &Editor{Mask: mask}
+			gtx, r, frame := newTestEditor(e)
+			e.SetText("secret")
+			gtx.Execute(key.FocusCmd{Tag: e})
+			frame()
+			frame()
+			e.SetCaret(0, e.Len())
+			r.Queue(key.Event{Name: name, Modifiers: key.ModShortcut, State: key.Press})
+			frame()
+			_, content, copied := r.WriteClipboard()
+			if want := mask == 0; copied != want {
+				t.Errorf("mask %q, key %s: copied %q, %v", mask, name, content, copied)
+			}
+			if mask != 0 && e.Text() != "secret" {
+				t.Errorf("key %s changed the masked text to %q", name, e.Text())
+			}
+		}
+	}
+}
+
+// TestEditorFilterMaxLen checks that filtered runes don't count towards MaxLen.
+func TestEditorFilterMaxLen(t *testing.T) {
+	e := &Editor{Filter: "0123456789é", MaxLen: 5}
+	e.Insert("a1b2c")
+	e.Insert("xé3y456")
+	if got := e.Text(); got != "12é34" {
+		t.Errorf("got %q, expected %q", got, "12é34")
+	}
+}
+
+func BenchmarkEditorTypeLongText(b *testing.B) {
+	for _, lines := range []int{100, 1000, 10000} {
+		b.Run(fmt.Sprintf("%d lines", lines), func(b *testing.B) {
+			e := new(Editor)
+			_, _, frame := newTestEditor(e)
+			e.SetText(strings.Repeat("the quick brown fox jumps over\n", lines))
+			frame()
+			for b.Loop() {
+				e.Insert("x")
+				frame()
+			}
+		})
+	}
+}
+
+func BenchmarkEditorFilter(b *testing.B) {
+	s := strings.Repeat("a1", 80000)
+	for b.Loop() {
+		e := &Editor{Filter: "0123456789"}
+		e.Insert(s)
+	}
 }

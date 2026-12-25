@@ -55,6 +55,7 @@ type Editor struct {
 	// If not enabled, carriage returns are inserted as newlines in the text.
 	Submit bool
 	// Mask replaces the visual display of each rune in the contents with the given rune.
+	// The contents can't be copied or cut to the clipboard while Mask is set.
 	// Newline characters are not masked. When non-zero, the unmasked contents
 	// are accessed by Len, Text, and SetText.
 	Mask rune
@@ -97,6 +98,8 @@ type Editor struct {
 	// is only not len(history) immediately after undo operations occur. It is framed as the "next" value
 	// to make the zero value consistent.
 	nextHistoryIdx int
+	// historySize is the size of the text in history, in bytes.
+	historySize int
 
 	pending []EditorEvent
 }
@@ -515,8 +518,15 @@ func (e *Editor) command(gtx layout.Context, k key.Event) (EditorEvent, bool) {
 			}
 			e.text.MoveWord(1*direction, selAct)
 		}
+		if k.Name == key.NameLeftArrow || k.Name == key.NameRightArrow {
+			// Don't move by a character as well.
+			return nil, false
+		}
 	}
-	if k.Modifiers.Contain(key.ModShortcut) {
+	// ModShortcut and ModShortcutAlt are the same key on some platforms, where
+	// deleting a word must not be taken for a shortcut.
+	deleteWord := moveByWord && (k.Name == key.NameDeleteBackward || k.Name == key.NameDeleteForward)
+	if k.Modifiers.Contain(key.ModShortcut) && !deleteWord {
 		switch k.Name {
 		// Initiate a paste operation, by requesting the clipboard contents; other
 		// half is in Editor.processKey() under clipboard.Event.
@@ -526,6 +536,10 @@ func (e *Editor) command(gtx layout.Context, k key.Event) (EditorEvent, bool) {
 			}
 		// Copy or Cut selection -- ignored if nothing selected.
 		case "C", "X":
+			if e.Mask != 0 {
+				// Don't reveal masked text, such as a password.
+				break
+			}
 			e.scratch = e.text.SelectedText(e.scratch)
 			if text := string(e.scratch); text != "" {
 				gtx.Execute(clipboard.WriteCmd{Type: "application/text", Data: io.NopCloser(strings.NewReader(text))})
@@ -958,6 +972,37 @@ type modification struct {
 	ReverseContent string
 }
 
+func (m modification) size() int {
+	return len(m.ApplyContent) + len(m.ReverseContent)
+}
+
+const (
+	// maxHistory is the maximum number of modifications in the undo history.
+	maxHistory = 10000
+	// maxHistorySize is the maximum size of the text in the undo history, in
+	// bytes. The latest modification is kept regardless of its size.
+	maxHistorySize = 16 << 20
+)
+
+// addHistory adds a modification to the undo history, replacing the
+// modifications that were undone. It drops the oldest modifications when the
+// history is too large.
+func (e *Editor) addHistory(mod modification) {
+	for i, undone := range e.history[e.nextHistoryIdx:] {
+		e.historySize -= undone.size()
+		e.history[e.nextHistoryIdx+i] = modification{}
+	}
+	e.history = append(e.history[:e.nextHistoryIdx], mod)
+	e.historySize += mod.size()
+	for len(e.history) > maxHistory || (len(e.history) > 1 && e.historySize > maxHistorySize) {
+		e.historySize -= e.history[0].size()
+		// Release the text now; the array itself is replaced when it is full.
+		e.history[0] = modification{}
+		e.history = e.history[1:]
+	}
+	e.nextHistoryIdx = len(e.history)
+}
+
 // undo applies the modification at e.history[e.historyIdx] and decrements
 // e.historyIdx.
 func (e *Editor) undo() (EditorEvent, bool) {
@@ -1004,23 +1049,29 @@ func (e *Editor) replace(start, end int, s string, addHistory bool) int {
 	end = min(end, length)
 	replaceSize := end - start
 	el := e.Len()
-	var sc int
-	idx := 0
-	for idx < len(s) {
-		if e.MaxLen > 0 && el-replaceSize+sc >= e.MaxLen {
-			s = s[:idx]
-			break
+	if e.Filter != "" {
+		var allowed strings.Builder
+		for idx := 0; idx < len(s); {
+			_, n := utf8.DecodeRuneInString(s[idx:])
+			if r := s[idx : idx+n]; strings.Contains(e.Filter, r) {
+				allowed.WriteString(r)
+			}
+			idx += n
 		}
-		_, n := utf8.DecodeRuneInString(s[idx:])
-		if e.Filter != "" && !strings.Contains(e.Filter, s[idx:idx+n]) {
-			s = s[:idx] + s[idx+n:]
-			continue
+		s = allowed.String()
+	}
+	if e.MaxLen > 0 {
+		room := e.MaxLen - (el - replaceSize)
+		idx := 0
+		for ; idx < len(s) && room > 0; room-- {
+			_, n := utf8.DecodeRuneInString(s[idx:])
+			idx += n
 		}
-		idx += n
-		sc++
+		s = s[:idx]
 	}
 
-	if addHistory {
+	// A replacement that changes nothing must not discard the redo history.
+	if addHistory && (replaceSize > 0 || s != "") {
 		deleted := make([]rune, 0, replaceSize)
 		readPos := e.text.ByteOffset(start)
 		for range replaceSize {
@@ -1028,18 +1079,14 @@ func (e *Editor) replace(start, end int, s string, addHistory bool) int {
 			readPos += int64(s)
 			deleted = append(deleted, ru)
 		}
-		if e.nextHistoryIdx < len(e.history) {
-			e.history = e.history[:e.nextHistoryIdx]
-		}
-		e.history = append(e.history, modification{
+		e.addHistory(modification{
 			StartRune:      start,
 			ApplyContent:   s,
 			ReverseContent: string(deleted),
 		})
-		e.nextHistoryIdx++
 	}
 
-	sc = e.text.Replace(start, end, s)
+	sc := e.text.Replace(start, end, s)
 	newEnd := start + sc
 	adjust := func(pos int) int {
 		switch {
@@ -1122,8 +1169,17 @@ func (e *Editor) deleteWord(distance int) (deletedRunes int) {
 			runes += 1
 		}
 	}
-	deletedRunes += e.Delete(runes * direction)
-	return deletedRunes
+	// Count in runes; Delete counts in grapheme clusters.
+	to := min(max(caret+runes*direction, 0), e.Len())
+	from := min(caret, to)
+	n := max(caret, to) - from
+	if n > 0 {
+		e.replace(from, from+n, "", true)
+		// Reset xoff.
+		e.text.MoveCaret(0, 0)
+		e.SetCaret(from, from)
+	}
+	return deletedRunes + n
 }
 
 // SelectionLen returns the length of the selection, in runes; it is
