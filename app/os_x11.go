@@ -49,6 +49,7 @@ import (
 
 	syscall "golang.org/x/sys/unix"
 
+	"gioui.org/app/internal/fcitx"
 	"gioui.org/app/internal/ibus"
 	"gioui.org/app/internal/xkb"
 )
@@ -65,6 +66,7 @@ type x11Window struct {
 	xkbEventBase C.int
 	xw           C.Window
 	ibus         *ibus.IBus
+	fcitx        *fcitx.Fcitx
 
 	atoms struct {
 		// "UTF8_STRING".
@@ -79,6 +81,8 @@ type x11Window struct {
 		primary C.Atom
 		// "CLIPBOARD_CONTENT", the clipboard destination property.
 		clipboardContent C.Atom
+		// "INCR", the type of a clipboard transfer sent in parts.
+		incr C.Atom
 		// "WM_DELETE_WINDOW"
 		evDelWindow C.Atom
 		// "ATOM"
@@ -119,6 +123,10 @@ type x11Window struct {
 	dispatchFns chan func()
 	handler     x11EventHandler
 	buf         [100]byte
+	loop        loopGoroutine
+	// incoming collects a large paste that arrives in parts.
+	incoming    []byte
+	readingIncr bool
 }
 
 var (
@@ -209,8 +217,8 @@ func (w *x11Window) Configure(options []Option) {
 		switch prev.Mode {
 		case Fullscreen:
 			w.config.Mode = Windowed
+			// The window manager restores the size from before.
 			w.sendWMStateEvent(_NET_WM_STATE_REMOVE, w.atoms.wmStateFullscreen, 0)
-			C.XResizeWindow(w.x, w.xw, C.uint(cnf.Size.X), C.uint(cnf.Size.Y))
 		case Minimized:
 			w.config.Mode = Windowed
 			w.raise()
@@ -341,6 +349,7 @@ func (w *x11Window) SetInputHint(_ key.InputHint) {}
 func (w *x11Window) EditorStateChanged(old, new editorState) {
 	if shouldCancelComposition(old, new) {
 		w.ibus.Reset()
+		w.fcitx.Reset()
 		w.w.SetComposingRegion(key.Range{-1, -1})
 	}
 }
@@ -360,6 +369,8 @@ func (w *x11Window) close() {
 	arr[0] = C.long(w.atoms.evDelWindow)
 	arr[1] = C.CurrentTime
 	w.ibus.Stop()
+	w.fcitx.Stop()
+	w.fcitx = nil
 	C.XSendEvent(w.x, w.xw, C.False, C.NoEventMask, &xev)
 }
 
@@ -402,6 +413,7 @@ func (w *x11Window) shutdown(err error) {
 }
 
 func (w *x11Window) Event() event.Event {
+	w.loop.enter()
 	for {
 		if w.delivered != nil {
 			e := w.delivered
@@ -423,8 +435,17 @@ func (w *x11Window) Event() event.Event {
 	}
 }
 
+// Run runs f on the event loop's goroutine. Window.Option and
+// Window.Perform may be called from any goroutine, but Xlib and the window
+// state belong to the loop, which may be blocked waiting for events: a
+// call from elsewhere is queued and the loop is woken to run it.
 func (w *x11Window) Run(f func()) {
-	f()
+	if w.loop.onLoop() {
+		f()
+		return
+	}
+	w.dispatchFns <- f
+	w.invalidate()
 }
 
 func (w *x11Window) Frame(frame *op.Ops) {
@@ -551,6 +572,8 @@ func (w *x11Window) destroy() {
 		w.xkb = nil
 	}
 	w.ibus.Stop()
+	w.fcitx.Stop()
+	w.fcitx = nil
 	C.XDestroyWindow(w.x, w.xw)
 	C.XCloseDisplay(w.x)
 	w.x = nil
@@ -608,32 +631,17 @@ func (h *x11EventHandler) handleEvents() bool {
 			kevt := (*C.XKeyPressedEvent)(unsafe.Pointer(xev))
 			sym, events := h.w.xkb.DispatchKey(uint32(kevt.keycode), ks)
 			handledByIME := false
-			if _type == C.KeyPress {
-				handledByIME = w.ibus.ProcessKey(sym, uint32(kevt.keycode), uint32(kevt.state))
+			if w.fcitx != nil {
+				// Fcitx takes X keycodes, and wants releases too.
+				handledByIME = w.fcitx.ProcessKey(sym, uint32(kevt.keycode), uint32(kevt.state), ks == key.Release, uint32(kevt.time))
+				if handledByIME && ks == key.Press {
+					w.fcitx.SetCursorLocation(w.imeCursorRect())
+				}
+			} else if _type == C.KeyPress {
+				// IBus takes evdev keycodes, which are X keycodes minus 8.
+				handledByIME = w.ibus.ProcessKey(sym, uint32(kevt.keycode)-8, uint32(kevt.state))
 				if handledByIME {
-					// Update IME cursor position
-					sel := w.w.EditorState().Selection
-					top := sel.Transform.Transform(sel.Caret.Pos.Add(f32.Pt(0, -sel.Caret.Ascent)))
-					bottom := sel.Transform.Transform(sel.Caret.Pos.Add(f32.Pt(0, sel.Caret.Descent)))
-					var pos image.Rectangle
-					pos.Min = image.Pt(int(top.X+.5), int(top.Y+.5))
-					pos.Max = image.Pt(int(bottom.X+.5), int(bottom.Y+.5))
-					if pos.Max.Y <= pos.Min.Y {
-						pos.Max.Y = pos.Min.Y + 1
-					}
-					if pos.Max.X <= pos.Min.X {
-						pos.Max.X = pos.Min.X + 1
-					}
-					root := C.XDefaultRootWindow(w.x)
-					var dstX, dstY C.int
-					var childReturn C.Window
-					C.XTranslateCoordinates(w.x, w.xw, root, 0, 0, &dstX, &dstY, &childReturn)
-					_ = childReturn
-					pos.Min.X += int(dstX)
-					pos.Min.Y += int(dstY)
-					pos.Max.X += int(dstX)
-					pos.Max.Y += int(dstY)
-					w.ibus.SetCursorLocation(pos)
+					w.ibus.SetCursorLocation(w.imeCursorRect())
 				}
 			}
 			if !handledByIME {
@@ -725,10 +733,12 @@ func (h *x11EventHandler) handleEvents() bool {
 			w.config.Focused = true
 			w.ProcessEvent(ConfigEvent{Config: w.config})
 			w.ibus.Focused(true)
+			w.fcitx.Focused(true)
 		case C.FocusOut:
 			w.config.Focused = false
 			w.ProcessEvent(ConfigEvent{Config: w.config})
 			w.ibus.Focused(false)
+			w.fcitx.Focused(false)
 		case C.ConfigureNotify: // window configuration change
 			cevt := (*C.XConfigureEvent)(unsafe.Pointer(xev))
 			if sz := image.Pt(int(cevt.width), int(cevt.height)); sz != w.config.Size {
@@ -745,22 +755,42 @@ func (h *x11EventHandler) handleEvents() bool {
 			if cevt.selection != w.atoms.clipboard {
 				break
 			}
-			var text C.XTextProperty
-			if st := C.XGetTextProperty(w.x, w.xw, &text, prop); st == 0 {
-				// Failed; ignore.
+			data, typ, ok := w.readProperty(prop, false)
+			if !ok {
 				break
 			}
-			if text.format != 8 || text.encoding != w.atoms.utf8string {
+			if typ == w.atoms.incr {
+				// A large paste arrives in parts: each time the property is
+				// deleted, the owner writes the next part, and an empty
+				// part ends it.
+				w.readingIncr = true
+				w.incoming = w.incoming[:0]
+				C.XDeleteProperty(w.x, w.xw, prop)
+				break
+			}
+			if typ != w.atoms.utf8string {
 				// Ignore non-utf-8 encoded strings.
 				break
 			}
-			str := C.GoStringN((*C.char)(unsafe.Pointer(text.value)), C.int(text.nitems))
-			w.ProcessEvent(transfer.DataEvent{
-				Type: "application/text",
-				Open: func() io.ReadCloser {
-					return io.NopCloser(strings.NewReader(str))
-				},
-			})
+			w.deliverPaste(string(data))
+		case C.PropertyNotify:
+			pevt := (*C.XPropertyEvent)(unsafe.Pointer(xev))
+			if !w.readingIncr || pevt.window != w.xw || pevt.atom != w.atoms.clipboardContent || pevt.state != C.PropertyNewValue {
+				break
+			}
+			data, _, ok := w.readProperty(pevt.atom, true)
+			if !ok {
+				w.readingIncr = false
+				break
+			}
+			if len(data) == 0 {
+				w.readingIncr = false
+				str := string(w.incoming)
+				w.incoming = nil
+				w.deliverPaste(str)
+				break
+			}
+			w.incoming = append(w.incoming, data...)
 		case C.SelectionRequest:
 			cevt := (*C.XSelectionRequestEvent)(unsafe.Pointer(xev))
 			if (cevt.selection != w.atoms.clipboard && cevt.selection != w.atoms.primary) || cevt.property == C.None {
@@ -879,7 +909,8 @@ func newX11Window(gioWin *callbacks, options []Option) error {
 			C.KeyPressMask | C.KeyReleaseMask | // keyboard
 			C.ButtonPressMask | C.ButtonReleaseMask | // mouse clicks
 			C.PointerMotionMask | // mouse movement
-			C.StructureNotifyMask, // resize
+			C.StructureNotifyMask | // resize
+			C.PropertyChangeMask, // large pastes arrive in parts
 		background_pixmap: C.None,
 		override_redirect: C.False,
 	}
@@ -924,6 +955,7 @@ func newX11Window(gioWin *callbacks, options []Option) error {
 	w.atoms.clipboard = w.atom("CLIPBOARD", false)
 	w.atoms.primary = w.atom("PRIMARY", false)
 	w.atoms.clipboardContent = w.atom("CLIPBOARD_CONTENT", false)
+	w.atoms.incr = w.atom("INCR", false)
 	w.atoms.atom = w.atom("ATOM", false)
 	w.atoms.targets = w.atom("TARGETS", false)
 	w.atoms.wmName = w.atom("_NET_WM_NAME", false)
@@ -937,7 +969,10 @@ func newX11Window(gioWin *callbacks, options []Option) error {
 	C.XSetWMProtocols(dpy, win, &w.atoms.evDelWindow, 1)
 
 	// IBus IME
-	if strings.Contains(os.Getenv("XMODIFIERS"), "@im=ibus") {
+	switch {
+	case fcitx.Wanted():
+		w.fcitx = fcitx.Start(ID, (*ibusEventHandler)(w))
+	case strings.Contains(os.Getenv("XMODIFIERS"), "@im=ibus"):
 		w.ibus, _ = ibus.Start(C.GoString(C.XDisplayString(dpy)), (*ibusEventHandler)(w))
 	}
 
@@ -1005,7 +1040,90 @@ func (w *x11Window) updateXkbKeymap() error {
 	return nil
 }
 
+// readProperty reads a property of 8-bit data from the window, and
+// deletes it if del is set.
+func (w *x11Window) readProperty(prop C.Atom, del bool) ([]byte, C.Atom, bool) {
+	var (
+		typ    C.Atom
+		format C.int
+		n      C.ulong
+		after  C.ulong
+		data   *C.uchar
+	)
+	d := C.Bool(C.False)
+	if del {
+		d = C.True
+	}
+	if st := C.XGetWindowProperty(w.x, w.xw, prop, 0, 1<<24, d, C.AnyPropertyType, &typ, &format, &n, &after, &data); st != C.Success {
+		return nil, 0, false
+	}
+	if data == nil {
+		return nil, typ, true
+	}
+	defer C.XFree(unsafe.Pointer(data))
+	if typ == w.atoms.incr {
+		return nil, typ, true
+	}
+	if format != 8 {
+		return nil, typ, false
+	}
+	return C.GoBytes(unsafe.Pointer(data), C.int(n)), typ, true
+}
+
+func (w *x11Window) deliverPaste(str string) {
+	w.ProcessEvent(transfer.DataEvent{
+		Type: "application/text",
+		Open: func() io.ReadCloser {
+			return io.NopCloser(strings.NewReader(str))
+		},
+	})
+}
+
+// imeCursorRect returns the caret in root window coordinates, for the
+// input method's candidate window.
+func (w *x11Window) imeCursorRect() image.Rectangle {
+	sel := w.w.EditorState().Selection
+	top := sel.Transform.Transform(sel.Caret.Pos.Add(f32.Pt(0, -sel.Caret.Ascent)))
+	bottom := sel.Transform.Transform(sel.Caret.Pos.Add(f32.Pt(0, sel.Caret.Descent)))
+	var pos image.Rectangle
+	pos.Min = image.Pt(int(top.X+.5), int(top.Y+.5))
+	pos.Max = image.Pt(int(bottom.X+.5), int(bottom.Y+.5))
+	if pos.Max.Y <= pos.Min.Y {
+		pos.Max.Y = pos.Min.Y + 1
+	}
+	if pos.Max.X <= pos.Min.X {
+		pos.Max.X = pos.Min.X + 1
+	}
+	root := C.XDefaultRootWindow(w.x)
+	var dstX, dstY C.int
+	var childReturn C.Window
+	C.XTranslateCoordinates(w.x, w.xw, root, 0, 0, &dstX, &dstY, &childReturn)
+	return pos.Add(image.Pt(int(dstX), int(dstY)))
+}
+
 type ibusEventHandler x11Window
+
+// ForwardKey delivers a key that the input method passed back.
+func (h *ibusEventHandler) ForwardKey(sym, state uint32, release bool) {
+	w := (*x11Window)(h)
+	select {
+	case w.dispatchFns <- func() {
+		ks := key.Press
+		if release {
+			ks = key.Release
+		}
+		mods := coreModifiers(state)
+		if name, ok := keysymName(sym); ok {
+			w.ProcessEvent(key.Event{Name: name, Modifiers: mods, State: ks})
+		}
+		if r := keysymRune(sym); ks == key.Press && r != 0 && mods&(key.ModCtrl|key.ModAlt|key.ModSuper) == 0 {
+			w.w.EditorInsert(string(r))
+		}
+	}:
+		w.invalidate()
+	default:
+	}
+}
 
 func (h *ibusEventHandler) Event(new string, sel key.Range, visible, preedit bool) {
 	w := (*x11Window)(h)

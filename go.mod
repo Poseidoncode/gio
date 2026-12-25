@@ -1,6 +1,6 @@
 module gioui.org
 
-go 1.24.0
+go 1.25.0
 
 require (
 	eliasnaur.com/font v0.0.0-20230308162249-dd43949cb42d
@@ -16,3 +16,8 @@ require (
 require golang.org/x/net v0.48.0
 
 require github.com/godbus/dbus/v5 v5.2.2
+
+require (
+	github.com/ebitengine/purego v0.11.3 // indirect
+	github.com/jezek/xgb v1.1.1 // indirect
+)
