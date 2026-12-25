@@ -79,6 +79,11 @@ type pointerFilter struct {
 	targetMimes []string
 }
 
+// empty reports whether the filter asks for no events at all.
+func (p *pointerFilter) empty() bool {
+	return p.kinds == 0 && len(p.sourceMimes) == 0 && len(p.targetMimes) == 0
+}
+
 type areaOp struct {
 	kind areaKind
 	rect image.Rectangle
@@ -818,8 +823,10 @@ func (q *pointerQueue) Push(handlers map[event.Tag]*handler, state pointerState,
 
 	p.last = e
 
-	if !p.pressed && len(p.entered) == 0 {
-		// No longer need to track pointer.
+	if !p.pressed && len(p.entered) == 0 && len(p.handlers) == 0 {
+		// No longer need to track pointer. A pointer over handlers that
+		// are not entered yet is kept, so they get their Enter when they
+		// ask.
 		state.pointers = slices.Concat(state.pointers[:pidx:pidx], state.pointers[pidx+1:])
 	} else {
 		state.pointers = slices.Clone(state.pointers)
@@ -925,12 +932,21 @@ func (q *pointerQueue) deliverEnterLeaveEvents(handlers map[event.Tag]*handler, 
 		}
 	}
 	// Deliver Enter events.
+	entered := hits[:0:0]
 	for _, k := range hits {
-		if _, found := searchTag(p.entered, k); found {
-			continue
-		}
 		h, ok := handlers[k]
 		if !ok {
+			continue
+		}
+		if h.filter.pointer.empty() {
+			// A handler that asked for no events in the last frame, such
+			// as one whose area was replayed from a cached macro while its
+			// widget didn't run, is not entered yet. It gets its Enter
+			// once it asks, instead of never.
+			continue
+		}
+		entered = append(entered, k)
+		if _, found := searchTag(p.entered, k); found {
 			continue
 		}
 		changed = true
@@ -942,7 +958,10 @@ func (q *pointerQueue) deliverEnterLeaveEvents(handlers map[event.Tag]*handler, 
 			evts = append(evts, taggedEvent{tag: k, event: e})
 		}
 	}
-	p.entered = hits
+	if len(entered) != len(p.entered) {
+		changed = true
+	}
+	p.entered = entered
 	return p, evts, cursor, changed
 }
 
