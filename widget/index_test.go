@@ -596,7 +596,9 @@ func TestIndexPositionRunes(t *testing.T) {
 				{runes: 21, lineCol: screenPos{line: 2, col: 3}, runIndex: 1, towardOrigin: true},
 				{runes: 22, lineCol: screenPos{line: 2, col: 4}, runIndex: 1, towardOrigin: true},
 				{runes: 23, lineCol: screenPos{line: 2, col: 5}, runIndex: 1, towardOrigin: true},
-				{runes: 24, lineCol: screenPos{line: 2, col: 6}, runIndex: 1, towardOrigin: true},
+				// The base direction is that of the locale, LTR, so the space
+				// between the RTL and LTR words belongs to the LTR run.
+				{runes: 23, lineCol: screenPos{line: 2, col: 5}, runIndex: 2, towardOrigin: false},
 				{runes: 24, lineCol: screenPos{line: 2, col: 6}, runIndex: 2, towardOrigin: false},
 				{runes: 25, lineCol: screenPos{line: 2, col: 7}, runIndex: 2, towardOrigin: false},
 				{runes: 26, lineCol: screenPos{line: 2, col: 8}, runIndex: 2, towardOrigin: false},
@@ -611,7 +613,9 @@ func TestIndexPositionRunes(t *testing.T) {
 				{runes: 35, lineCol: screenPos{line: 4, col: 0}, runIndex: 0, towardOrigin: true},
 				{runes: 36, lineCol: screenPos{line: 4, col: 1}, runIndex: 0, towardOrigin: true},
 				{runes: 37, lineCol: screenPos{line: 4, col: 2}, runIndex: 0, towardOrigin: true},
-				{runes: 38, lineCol: screenPos{line: 4, col: 3}, runIndex: 0, towardOrigin: true},
+				// So does the final period.
+				{runes: 37, lineCol: screenPos{line: 4, col: 2}, runIndex: 1, towardOrigin: false},
+				{runes: 38, lineCol: screenPos{line: 4, col: 3}, runIndex: 1, towardOrigin: false},
 			},
 		},
 	} {
