@@ -74,6 +74,7 @@ type stenciler struct {
 	fbos          fboSet
 	intersections fboSet
 	indexBuf      driver.Buffer
+	covers        coverCache
 }
 
 type stencilUniforms struct {
@@ -299,6 +300,7 @@ func (s *fboSet) delete(ctx driver.Device, idx int) {
 func (s *stenciler) release() {
 	s.fbos.delete(s.ctx, 0)
 	s.intersections.delete(s.ctx, 0)
+	s.covers.release()
 	s.pipeline.pipeline.Release()
 	s.ipipeline.pipeline.Release()
 	s.indexBuf.Release()
@@ -348,6 +350,9 @@ func (s *stenciler) beginIntersect(sizes []image.Point) {
 }
 
 func (s *stenciler) cover(idx int) FBO {
+	if idx >= coverCacheBase {
+		return s.covers.fbo(idx)
+	}
 	return s.fbos.fbos[idx]
 }
 

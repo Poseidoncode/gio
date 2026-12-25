@@ -137,6 +137,8 @@ type pathOp struct {
 	pathVerts []byte
 	parent    *pathOp
 	place     placement
+	// cover is the state of the path in the coverage cache.
+	cover uint8
 }
 
 type imageOp struct {
@@ -167,6 +169,10 @@ type opKey struct {
 	outline        bool
 	strokeWidth    float32
 	sx, hx, sy, hy float32
+	// ox and oy are the fractional part of the translation, which is
+	// built into the vertices of a path along with the rest of the
+	// transform.
+	ox, oy float32
 	ops.Key
 }
 
@@ -678,12 +684,18 @@ func createColorPrograms(b driver.Device, vsSrc shader.Sources, fsSrc [3]shader.
 }
 
 func (r *renderer) stencilClips(pathCache *opCache, ops []*pathOp) {
+	if cacheCovers {
+		r.stencilCovers(pathCache, ops)
+	}
 	if len(r.packer.sizes) == 0 {
 		return
 	}
 	fbo := -1
 	r.pather.begin(r.packer.sizes)
 	for _, p := range ops {
+		if p.cover != coverNone {
+			continue
+		}
 		if fbo != p.place.Idx {
 			if fbo != -1 {
 				r.ctx.EndRenderPass()
@@ -805,6 +817,9 @@ func (r *renderer) packIntersections(ops []imageOp) {
 func (r *renderer) packStencils(pops *[]*pathOp) {
 	r.packer.clear()
 	ops := *pops
+	if cacheCovers {
+		r.placeCovers(ops)
+	}
 	// Allocate atlas space for cover textures.
 	var i int
 	for i < len(ops) {
@@ -812,6 +827,10 @@ func (r *renderer) packStencils(pops *[]*pathOp) {
 		if p.clip.Empty() {
 			ops[i] = ops[len(ops)-1]
 			ops = ops[:len(ops)-1]
+			continue
+		}
+		if p.cover != coverNone {
+			i++
 			continue
 		}
 		place, ok := r.packer.add(p.clip.Size())
@@ -978,11 +997,13 @@ func (d *drawOps) save(id int, state f32.Affine2D) {
 }
 
 func (k opKey) SetTransform(t f32.Affine2D) opKey {
-	sx, hx, _, hy, sy, _ := t.Elems()
+	sx, hx, ox, hy, sy, oy := t.Elems()
 	k.sx = sx
 	k.hx = hx
 	k.hy = hy
 	k.sy = sy
+	k.ox = ox
+	k.oy = oy
 	return k
 }
 
