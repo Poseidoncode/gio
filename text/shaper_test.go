@@ -581,3 +581,38 @@ func TestShapeStringRuneAccounting(t *testing.T) {
 		})
 	}
 }
+
+// TestCacheSpaceTrim ensures that the layout cache distinguishes text shaped
+// with and without trimming of trailing whitespace.
+func TestCacheSpaceTrim(t *testing.T) {
+	ltrFace, _ := opentype.Parse(goregular.TTF)
+	collection := []FontFace{{Face: ltrFace}}
+	newShaper := func() *Shaper { return NewShaper(NoSystemFonts(), WithCollection(collection)) }
+	// lineEnd returns the advance of the space that ends the first line.
+	lineEnd := func(cache *Shaper, disableTrim bool) fixed.Int26_6 {
+		cache.LayoutString(Parameters{
+			PxPerEm:          fixed.I(16),
+			MaxWidth:         60,
+			Locale:           english,
+			DisableSpaceTrim: disableTrim,
+		}, "abcdef defghi")
+		for g, ok := cache.NextGlyph(); ok; g, ok = cache.NextGlyph() {
+			if g.Flags&FlagLineBreak != 0 {
+				return g.Advance
+			}
+		}
+		t.Fatal("no line break")
+		return 0
+	}
+	trimmed, untrimmed := lineEnd(newShaper(), false), lineEnd(newShaper(), true)
+	if trimmed == untrimmed {
+		t.Fatalf("trimming has no effect on the advance %v", trimmed)
+	}
+	cache := newShaper()
+	if got := lineEnd(cache, false); got != trimmed {
+		t.Errorf("got trimmed advance %v, expected %v", got, trimmed)
+	}
+	if got := lineEnd(cache, true); got != untrimmed {
+		t.Errorf("got untrimmed advance %v, expected %v", got, untrimmed)
+	}
+}

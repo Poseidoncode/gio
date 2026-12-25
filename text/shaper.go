@@ -439,18 +439,19 @@ func (l *Shaper) layoutText(params Parameters, str string, txt io.Reader) {
 func (l *Shaper) layoutParagraph(params Parameters, asStr string) document {
 	// Alignment is not part of the cache key because changing it does not impact shaping.
 	lk := layoutKey{
-		ppem:            params.PxPerEm,
-		maxWidth:        params.MaxWidth,
-		minWidth:        params.MinWidth,
-		maxLines:        params.MaxLines,
-		truncator:       params.Truncator,
-		locale:          params.Locale,
-		font:            params.Font,
-		forceTruncate:   params.forceTruncate,
-		wrapPolicy:      params.WrapPolicy,
-		str:             asStr,
-		lineHeight:      params.LineHeight,
-		lineHeightScale: params.LineHeightScale,
+		ppem:             params.PxPerEm,
+		maxWidth:         params.MaxWidth,
+		minWidth:         params.MinWidth,
+		maxLines:         params.MaxLines,
+		truncator:        params.Truncator,
+		locale:           params.Locale,
+		font:             params.Font,
+		forceTruncate:    params.forceTruncate,
+		wrapPolicy:       params.WrapPolicy,
+		str:              asStr,
+		lineHeight:       params.LineHeight,
+		lineHeightScale:  params.LineHeightScale,
+		disableSpaceTrim: params.DisableSpaceTrim,
 	}
 	if l, ok := l.layoutCache.Get(lk); ok {
 		return l
