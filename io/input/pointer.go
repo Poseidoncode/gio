@@ -678,14 +678,23 @@ func (q *pointerQueue) Frame(handlers map[event.Tag]*handler, state pointerState
 			if h.filter.pointer.kinds&pointer.Scroll != 0 {
 				area.semantic.content.gestures |= ScrollGesture
 			}
-			area.semantic.valid = area.semantic.content.gestures != 0
+			// Keep areas that are valid because of a semantic operation.
+			if area.semantic.content.gestures != 0 {
+				area.semantic.valid = true
+			}
 		}
 	}
 	var evts []taggedEvent
 	for i, p := range state.pointers {
+		cancelled := false
+		if _, ok := handlers[p.dataSource]; p.dataSource != nil && !ok {
+			// The source disappeared during the transfer.
+			p, evts = q.deliverTransferCancelEvent(handlers, p, evts)
+			cancelled = true
+		}
 		changed := false
 		p, evts, state.cursor, changed = q.deliverEnterLeaveEvents(handlers, state.cursor, p, evts, p.last)
-		if changed {
+		if changed || cancelled {
 			state.pointers = slices.Clone(state.pointers)
 			state.pointers[i] = p
 		}
@@ -879,10 +888,15 @@ func (q *pointerQueue) deliverEnterLeaveEvents(handlers map[event.Tag]*handler, 
 	var hits []event.Tag
 	if e.Kind == pointer.Leave || e.Source != pointer.Mouse && !p.pressed && e.Kind != pointer.Press {
 		// Consider non-mouse pointers leaving when they're released.
+		if !p.pressed {
+			// The pointer is no longer over any handler. Forget them, so
+			// that Push can stop tracking the pointer.
+			p.handlers = nil
+		}
 	} else {
 		var transSrc *pointerFilter
-		if p.dataSource != nil {
-			transSrc = &handlers[p.dataSource].filter.pointer
+		if h, ok := handlers[p.dataSource]; ok && p.dataSource != nil {
+			transSrc = &h.filter.pointer
 		}
 		cursor = q.hitTest(e.Position, func(n *hitNode) bool {
 			h, ok := handlers[n.tag]
@@ -913,6 +927,7 @@ func (q *pointerQueue) deliverEnterLeaveEvents(handlers map[event.Tag]*handler, 
 			p.handlers = hits
 		}
 	}
+	var entered []event.Tag
 	// Deliver Leave events.
 	for _, k := range p.entered {
 		if _, found := searchTag(hits, k); found {
@@ -920,6 +935,12 @@ func (q *pointerQueue) deliverEnterLeaveEvents(handlers map[event.Tag]*handler, 
 		}
 		h, ok := handlers[k]
 		if !ok {
+			continue
+		}
+		if h.filter.pointer.empty() {
+			// The handler asked for no events in the last frame. Keep it
+			// entered, so it gets its Leave once it asks.
+			entered = append(entered, k)
 			continue
 		}
 		changed = true
@@ -932,10 +953,13 @@ func (q *pointerQueue) deliverEnterLeaveEvents(handlers map[event.Tag]*handler, 
 		}
 	}
 	// Deliver Enter events.
-	entered := hits[:0:0]
 	for _, k := range hits {
 		h, ok := handlers[k]
 		if !ok {
+			continue
+		}
+		if _, found := searchTag(p.entered, k); found {
+			entered = append(entered, k)
 			continue
 		}
 		if h.filter.pointer.empty() {
@@ -946,9 +970,6 @@ func (q *pointerQueue) deliverEnterLeaveEvents(handlers map[event.Tag]*handler, 
 			continue
 		}
 		entered = append(entered, k)
-		if _, found := searchTag(p.entered, k); found {
-			continue
-		}
 		changed = true
 		e := e
 		e.Kind = pointer.Enter
@@ -992,8 +1013,13 @@ func (q *pointerQueue) deliverDropEvent(handlers map[event.Tag]*handler, p point
 	if p.dataSource == nil {
 		return p, evts
 	}
+	source, ok := handlers[p.dataSource]
+	if !ok {
+		// The source disappeared during the transfer.
+		return q.deliverTransferCancelEvent(handlers, p, evts)
+	}
 	// Request data from the source.
-	src := &handlers[p.dataSource].filter.pointer
+	src := &source.filter.pointer
 	for _, k := range p.entered {
 		h := handlers[k]
 		if m, ok := firstMimeMatch(src, &h.filter.pointer); ok {
@@ -1007,11 +1033,19 @@ func (q *pointerQueue) deliverDropEvent(handlers map[event.Tag]*handler, p point
 }
 
 func (q *pointerQueue) deliverTransferCancelEvent(handlers map[event.Tag]*handler, p pointerInfo, evts []taggedEvent) (pointerInfo, []taggedEvent) {
-	evts = append(evts, taggedEvent{tag: p.dataSource, event: transfer.CancelEvent{}})
+	source, hasSource := handlers[p.dataSource]
+	if hasSource {
+		evts = append(evts, taggedEvent{tag: p.dataSource, event: transfer.CancelEvent{}})
+	}
 	// Cancel all potential targets.
-	src := &handlers[p.dataSource].filter.pointer
 	for k, h := range handlers {
-		if _, ok := firstMimeMatch(src, &h.filter.pointer); ok {
+		// The types offered by a source that disappeared are unknown, so
+		// cancel every target.
+		match := len(h.filter.pointer.targetMimes) > 0
+		if hasSource {
+			_, match = firstMimeMatch(&source.filter.pointer, &h.filter.pointer)
+		}
+		if match {
 			evts = append(evts, taggedEvent{tag: k, event: transfer.CancelEvent{}})
 		}
 	}
