@@ -5,6 +5,7 @@ package input
 import (
 	"fmt"
 	"image"
+	"math"
 	"reflect"
 	"testing"
 
@@ -132,4 +133,28 @@ func printTree(indent int, n SemanticNode) {
 	for _, c := range n.Children {
 		printTree(indent+1, c)
 	}
+}
+
+// TestRotatedBounds checks the bounds of a rotated area.
+func TestRotatedBounds(t *testing.T) {
+	var r Router
+	ops := new(op.Ops)
+	tr := op.Affine(f32.AffineId().Rotate(f32.Pt(50, 50), math.Pi/2)).Push(ops)
+	c := clip.Rect(image.Rect(0, 0, 100, 40)).Push(ops)
+	semantic.LabelOp("rotated").Add(ops)
+	c.Pop()
+	tr.Pop()
+	r.Frame(ops)
+	for _, n := range r.AppendSemantics(nil) {
+		if n.Desc.Label != "rotated" {
+			continue
+		}
+		// Rounding may add a pixel.
+		got, want := n.Desc.Bounds, image.Rect(60, 0, 100, 100)
+		if !want.In(got) || !got.In(want.Inset(-1)) {
+			t.Errorf("got bounds %v, expected %v", got, want)
+		}
+		return
+	}
+	t.Error("rotated area not found")
 }

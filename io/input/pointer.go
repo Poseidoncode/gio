@@ -1114,8 +1114,15 @@ func (op *areaOp) Hit(pos f32.Point) bool {
 }
 
 func (a *areaNode) bounds() image.Rectangle {
+	// Transform every corner, because the transformation may rotate or
+	// mirror the area.
+	r := f32internal.FRect(a.area.rect)
+	p0 := a.trans.Transform(r.Min)
+	p1 := a.trans.Transform(f32.Pt(r.Max.X, r.Min.Y))
+	p2 := a.trans.Transform(r.Max)
+	p3 := a.trans.Transform(f32.Pt(r.Min.X, r.Max.Y))
 	return f32internal.Rectangle{
-		Min: a.trans.Transform(f32internal.FPt(a.area.rect.Min)),
-		Max: a.trans.Transform(f32internal.FPt(a.area.rect.Max)),
+		Min: f32.Pt(min(p0.X, p1.X, p2.X, p3.X), min(p0.Y, p1.Y, p2.Y, p3.Y)),
+		Max: f32.Pt(max(p0.X, p1.X, p2.X, p3.X), max(p0.Y, p1.Y, p2.Y, p3.Y)),
 	}.Round()
 }

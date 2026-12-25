@@ -330,3 +330,23 @@ func assertKeyboard(t *testing.T, router *Router, expected TextInputState) {
 		t.Errorf("expected %v keyboard, got %v", expected, got)
 	}
 }
+
+// TestSystemEventCatchAll checks that a filter for all keys doesn't match a
+// [SystemEvent], even when another filter asks for its key.
+func TestSystemEventCatchAll(t *testing.T) {
+	r := new(Router)
+	all, tab := key.Filter{}, key.Filter{Name: key.NameTab}
+	r.Event(all)
+	r.Event(tab)
+	r.Frame(new(op.Ops))
+
+	press := key.Event{Name: key.NameTab, State: key.Press}
+	r.Queue(SystemEvent{Event: press})
+	if e, ok := r.Event(all); ok {
+		t.Errorf("filter for all keys matched the system event %v", e)
+	}
+	r.Queue(SystemEvent{Event: press})
+	if e, ok := r.Event(tab); !ok || e != press {
+		t.Errorf("explicit filter got %v, %v", e, ok)
+	}
+}

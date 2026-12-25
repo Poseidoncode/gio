@@ -175,6 +175,8 @@ type inputState struct {
 type taggedEvent struct {
 	event event.Event
 	tag   event.Tag
+	// system is set for events queued as a [SystemEvent].
+	system bool
 }
 
 // Source returns a Source backed by this Router.
@@ -304,7 +306,7 @@ func (q *Router) Event(filters ...event.Filter) (event.Event, bool) {
 			match := false
 			switch e := evt.event.(type) {
 			case key.Event:
-				match = q.key.scratchFilter.Matches(change.state.keyState.focus, e, false)
+				match = q.key.scratchFilter.Matches(change.state.keyState.focus, e, evt.system)
 			default:
 				for _, tf := range q.scratchFilters {
 					if evt.tag == tf.tag && tf.filter.Matches(evt.event) {
@@ -457,9 +459,14 @@ func (q *Router) processEvent(e event.Event, system bool) {
 	case key.Event:
 		var evts []taggedEvent
 		if q.key.filter.Matches(state.keyState.focus, e, system) {
-			evts = append(evts, taggedEvent{event: e})
+			evts = append(evts, taggedEvent{event: e, system: system})
 		}
-		q.changeState(e, state, evts)
+		var trigger event.Event = e
+		if system {
+			// Keep the marker, in case the event is replayed.
+			trigger = SystemEvent{Event: e}
+		}
+		q.changeState(trigger, state, evts)
 	case key.SnippetEvent:
 		// Expand existing, overlapping snippet.
 		if r := state.content.Snippet.Range; rangeOverlaps(r, key.Range(e)) {
