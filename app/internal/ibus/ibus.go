@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"gioui.org/internal/debug"
 	"gioui.org/io/key"
@@ -24,10 +25,11 @@ type EventHandler interface {
 const inputContextIface = "org.freedesktop.IBus.InputContext"
 
 type IBus struct {
-	inputContextObject   dbus.BusObject
-	ibusConn             *dbus.Conn
-	h                    EventHandler
-	visible, compositing bool
+	inputContextObject dbus.BusObject
+	ibusConn           *dbus.Conn
+	h                  EventHandler
+	visible            bool
+	compositing        atomic.Bool
 }
 
 var imeLogger = log.New(log.Writer(), "[ime] ", log.Default().Flags())
@@ -82,7 +84,7 @@ func Start(displayStr string, h EventHandler) (*IBus, error) {
 
 	var xdgconf string
 	{
-		xdgconf = os.Getenv("XDG_CONFIG_DIR")
+		xdgconf = os.Getenv("XDG_CONFIG_HOME")
 		if xdgconf == "" {
 			xdgconf = os.ExpandEnv("$HOME/.config/")
 		}
@@ -247,7 +249,7 @@ func (h *messageHandler) DeliverSignal(iface, name string, signal *dbus.Signal) 
 
 	ibus := (*IBus)(h)
 
-	if h.ibusConn == nil || !h.compositing {
+	if h.ibusConn == nil || !h.compositing.Load() {
 		return
 	}
 
@@ -303,10 +305,12 @@ func (ibus *IBus) ProcessKey(sym, keycode, state uint32) bool {
 		return false
 	}
 
+	// IBus may send text before it answers the key, so accept text from now on.
+	was := ibus.compositing.Swap(true)
 	var out bool
 	ibus.inputContextObject.Call(inputContextIface+".ProcessKeyEvent", 0, sym, keycode, state).Store(&out)
-	if out {
-		ibus.compositing = true
+	if !out && !was {
+		ibus.compositing.Store(false)
 	}
 	return out
 }
@@ -328,6 +332,6 @@ func (ibus *IBus) Reset() {
 	if ibus == nil || ibus.ibusConn == nil {
 		return
 	}
-	ibus.compositing = false
+	ibus.compositing.Store(false)
 	ibus.inputContextObject.Call(inputContextIface+".Reset", 0)
 }

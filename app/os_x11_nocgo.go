@@ -595,13 +595,13 @@ func (w *x11Window) selectionRequest(e xproto.SelectionRequestEvent) {
 	if (e.Selection != w.atoms.clipboard && e.Selection != w.atoms.primary) || e.Property == xproto.AtomNone {
 		return
 	}
-	notify := func() {
+	notify := func(property xproto.Atom) {
 		ev := xproto.SelectionNotifyEvent{
 			Time:      e.Time,
 			Requestor: e.Requestor,
 			Selection: e.Selection,
 			Target:    e.Target,
-			Property:  e.Property,
+			Property:  property,
 		}
 		xproto.SendEvent(w.conn, false, e.Requestor, 0, string(ev.Bytes()))
 	}
@@ -613,7 +613,7 @@ func (w *x11Window) selectionRequest(e xproto.SelectionRequestEvent) {
 			binary.LittleEndian.PutUint32(buf[4*i:], uint32(a))
 		}
 		xproto.ChangeProperty(w.conn, xproto.PropModeReplace, e.Requestor, e.Property, w.atoms.atom, 32, uint32(len(formats)), buf)
-		notify()
+		notify(e.Property)
 	case w.atoms.plaintext, w.atoms.utf8string, w.atoms.gtkTextBufferContents:
 		c := w.clipboard.content
 		if len(c) > incrChunk {
@@ -631,11 +631,14 @@ func (w *x11Window) selectionRequest(e xproto.SelectionRequestEvent) {
 			var size [4]byte
 			binary.LittleEndian.PutUint32(size[:], uint32(len(c)))
 			xproto.ChangeProperty(w.conn, xproto.PropModeReplace, e.Requestor, e.Property, w.atoms.incr, 32, 1, size[:])
-			notify()
+			notify(e.Property)
 			return
 		}
 		xproto.ChangeProperty(w.conn, xproto.PropModeReplace, e.Requestor, e.Property, e.Target, 8, uint32(len(c)), c)
-		notify()
+		notify(e.Property)
+	default:
+		// Refuse the format, or the requestor waits for an answer.
+		notify(xproto.AtomNone)
 	}
 }
 

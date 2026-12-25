@@ -791,7 +791,7 @@ func (h *x11EventHandler) handleEvents() bool {
 				// Unsupported clipboard or obsolete requestor.
 				break
 			}
-			notify := func() {
+			notify := func(property C.Atom) {
 				var xev C.XEvent
 				ev := (*C.XSelectionEvent)(unsafe.Pointer(&xev))
 				*ev = C.XSelectionEvent{
@@ -800,7 +800,7 @@ func (h *x11EventHandler) handleEvents() bool {
 					requestor: cevt.requestor,
 					selection: cevt.selection,
 					target:    cevt.target,
-					property:  cevt.property,
+					property:  property,
 					time:      cevt.time,
 				}
 				C.XSendEvent(w.x, cevt.requestor, 0, 0, &xev)
@@ -821,7 +821,7 @@ func (h *x11EventHandler) handleEvents() bool {
 					(*C.uchar)(unsafe.Pointer(&formats)), C.int(len(formats)),
 				)
 				// ...then notify the requestor.
-				notify()
+				notify(cevt.property)
 			case w.atoms.plaintext, w.atoms.utf8string, w.atoms.gtk_text_buffer_contents:
 				content := w.clipboard.content
 				ptr := (*C.uchar)(unsafe.Pointer(unsafe.SliceData(content)))
@@ -829,7 +829,10 @@ func (h *x11EventHandler) handleEvents() bool {
 					8 /* bitwidth */, C.PropModeReplace,
 					ptr, C.int(len(content)),
 				)
-				notify()
+				notify(cevt.property)
+			default:
+				// Refuse the format, or the requestor waits for an answer.
+				notify(C.None)
 			}
 		case C.ClientMessage: // extensions
 			cevt := (*C.XClientMessageEvent)(unsafe.Pointer(xev))
