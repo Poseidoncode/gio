@@ -43,9 +43,10 @@ type document struct {
 // append adds the lines of other to the end of l and ensures they
 // are aligned to the same width.
 func (l *document) append(other document) {
+	first := len(l.lines)
 	l.lines = append(l.lines, other.lines...)
 	l.alignWidth = max(l.alignWidth, other.alignWidth)
-	calculateYOffsets(l.lines)
+	calculateYOffsets(l.lines, first)
 }
 
 // reset empties the document in preparation to reuse its memory.
@@ -453,18 +454,17 @@ func (s *shaperImpl) Layout(params Parameters, txt io.RuneReader) document {
 	return s.LayoutRunes(params, s.scratchRunes)
 }
 
-func calculateYOffsets(lines []line) {
-	if len(lines) < 1 {
-		return
-	}
-	// Ceil the first value to ensure that we don't baseline it too close to the top of the
-	// viewport and cut off the top pixel.
-	currentY := lines[0].ascent.Ceil()
-	for i := range lines {
-		if i > 0 {
-			currentY += lines[i].lineHeight.Round()
+// calculateYOffsets computes the offsets of the lines from index first. The
+// offsets of the lines before it must be up to date.
+func calculateYOffsets(lines []line, first int) {
+	for i := first; i < len(lines); i++ {
+		if i == 0 {
+			// Ceil the first value to ensure that we don't baseline it too close to the top of the
+			// viewport and cut off the top pixel.
+			lines[i].yOffset = lines[i].ascent.Ceil()
+		} else {
+			lines[i].yOffset = lines[i-1].yOffset + lines[i].lineHeight.Round()
 		}
-		lines[i].yOffset = currentY
 	}
 }
 
@@ -520,7 +520,7 @@ func (s *shaperImpl) LayoutRunes(params Parameters, txt []rune) document {
 	for i := range textLines {
 		textLines[i].lineHeight = maxHeight
 	}
-	calculateYOffsets(textLines)
+	calculateYOffsets(textLines, 0)
 	return document{
 		lines:      textLines,
 		alignment:  params.Alignment,

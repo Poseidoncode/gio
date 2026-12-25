@@ -304,9 +304,10 @@ func (e *textView) Layout(gtx layout.Context, lt *text.Shaper, font font.Font, s
 
 	if viewSize := e.calculateViewSize(gtx); viewSize != e.viewSize {
 		e.viewSize = viewSize
-		e.invalidate()
+		// The text layout doesn't depend on the view size, but the visible
+		// part of the text does.
+		e.version++
 	}
-	e.makeValid()
 }
 
 // PaintSelection clips and paints the visible text selection rectangles using

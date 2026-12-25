@@ -399,12 +399,18 @@ func (l *Shaper) countUnreadByString() int {
 func (l *Shaper) layoutText(params Parameters, str string, txt io.Reader) {
 	l.reset(params.Alignment)
 	truncating := params.MaxLines > 0
+	// Reserve room in the cache for every paragraph of the document. Otherwise,
+	// laying out a long document again would find that each paragraph was evicted
+	// just before it is needed.
+	paragraphs := 0
 	// IMPORTANT: Keep these two loop bodies in sync. If we try to unify them by making the
 	// iterator implementation dynamic, Go fails to inline the whole loop and we add tons of
 	// unnecessary allocs.
 	if txt == nil {
 		for paragraph, isLast := range l.iterateParagraphByString(str) {
 			params.forceTruncate = truncating && !isLast
+			paragraphs++
+			l.layoutCache.reserve(paragraphs)
 			lines := l.layoutParagraph(params, paragraph)
 			l.txt.append(lines)
 			if truncating {
@@ -420,6 +426,8 @@ func (l *Shaper) layoutText(params Parameters, str string, txt io.Reader) {
 	} else {
 		for paragraph, isLast := range l.iterateParagraphByReader(txt) {
 			params.forceTruncate = truncating && !isLast
+			paragraphs++
+			l.layoutCache.reserve(paragraphs)
 			lines := l.layoutParagraph(params, paragraph)
 			l.txt.append(lines)
 			if truncating {

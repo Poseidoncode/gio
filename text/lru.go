@@ -25,6 +25,15 @@ type entry[K comparable, V any] struct {
 type lru[K comparable, V any] struct {
 	m          map[K]*entry[K, V]
 	head, tail *entry[K, V]
+	// extra is the number of entries allowed in addition to maxSize.
+	extra int
+}
+
+// reserve makes room for n entries in addition to maxSize. The room shrinks
+// by one for every entry added, so that it is returned unless it is
+// reserved again.
+func (l *lru[K, V]) reserve(n int) {
+	l.extra = max(l.extra, min(n, maxExtra))
 }
 
 // Get fetches the value associated with the given key, if any.
@@ -48,10 +57,14 @@ func (l *lru[K, V]) Put(k K, v V) {
 		l.head.prev = l.tail
 		l.tail.next = l.head
 	}
+	if old, ok := l.m[k]; ok {
+		l.remove(old)
+	}
 	val := &entry[K, V]{key: k, v: v}
 	l.m[k] = val
 	l.insert(val)
-	if len(l.m) > maxSize {
+	l.extra = max(l.extra-1, 0)
+	for len(l.m) > maxSize+l.extra {
 		oldest := l.tail.next
 		l.remove(oldest)
 		delete(l.m, oldest.key)
@@ -164,7 +177,12 @@ type layoutKey struct {
 	disableSpaceTrim   bool
 }
 
+// maxSize is the number of entries in a cache.
 const maxSize = 1000
+
+// maxExtra limits the number of entries a cache can reserve in addition to
+// maxSize.
+const maxExtra = 50000
 
 func gidsEqual(a []glyphInfo, glyphs []Glyph) bool {
 	if len(a) != len(glyphs) {

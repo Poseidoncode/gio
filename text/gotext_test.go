@@ -560,3 +560,26 @@ func TestGlyphIDPacking(t *testing.T) {
 		})
 	}
 }
+
+// TestDocumentAppendOffsets checks that lines appended in parts are positioned
+// like lines appended at once.
+func TestDocumentAppendOffsets(t *testing.T) {
+	lines := []line{
+		{ascent: fixed.I(9) + 1, lineHeight: fixed.I(12)},
+		{ascent: fixed.I(9), lineHeight: fixed.I(14) + 40},
+		{ascent: fixed.I(20), lineHeight: fixed.I(25)},
+		{ascent: fixed.I(9), lineHeight: fixed.I(12)},
+	}
+	want := []int{10, 25, 50, 62}
+	for split := range len(lines) + 1 {
+		var doc document
+		doc.append(document{lines: lines[:split]})
+		doc.append(document{})
+		doc.append(document{lines: lines[split:]})
+		for i, l := range doc.lines {
+			if l.yOffset != want[i] {
+				t.Errorf("split at %d: line %d has offset %d, expected %d", split, i, l.yOffset, want[i])
+			}
+		}
+	}
+}
