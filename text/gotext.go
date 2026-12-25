@@ -651,7 +651,12 @@ func (s *shaperImpl) Bitmaps(ops *op.Ops, gs []Glyph) op.CallOp {
 				var img image.Image
 				switch glyphData.Format {
 				case font.PNG, font.JPG, font.TIFF:
-					img, _, _ = image.Decode(bytes.NewReader(glyphData.Data))
+					var err error
+					img, _, err = image.Decode(bytes.NewReader(glyphData.Data))
+					if err != nil || img.Bounds().Empty() {
+						// The font is damaged, or its format is unknown.
+						continue
+					}
 				case font.BlackAndWhite:
 					// This is a complex family of uncompressed bitmaps that don't seem to be
 					// very common in practice. We can try adding support later if needed.

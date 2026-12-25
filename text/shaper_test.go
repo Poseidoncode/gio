@@ -616,3 +616,63 @@ func TestCacheSpaceTrim(t *testing.T) {
 		t.Errorf("got untrimmed advance %v, expected %v", got, untrimmed)
 	}
 }
+
+func newGoRegularShaper(t *testing.T) *Shaper {
+	t.Helper()
+	face, err := opentype.Parse(goregular.TTF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NewShaper(NoSystemFonts(), WithCollection([]FontFace{{Face: face}}))
+}
+
+// TestTruncatedRuneCount checks that the rune counts of a truncated text add up
+// to its length, even when it is longer than 65535 runes.
+func TestTruncatedRuneCount(t *testing.T) {
+	s := newGoRegularShaper(t)
+	const n = 70000
+	for _, txt := range []string{strings.Repeat("a", n), strings.Repeat("a\n", n/2)} {
+		s.LayoutString(Parameters{PxPerEm: fixed.I(10), MaxWidth: 100, MaxLines: 1}, txt)
+		total := 0
+		for g, ok := s.NextGlyph(); ok; g, ok = s.NextGlyph() {
+			total += int(g.Runes)
+		}
+		if total != n {
+			t.Errorf("text %q...: got %d runes, expected %d", txt[:4], total, n)
+		}
+	}
+}
+
+// TestLargeText checks that very large glyphs can be laid out and drawn.
+func TestLargeText(t *testing.T) {
+	s := newGoRegularShaper(t)
+	for _, px := range []int{1023, 1024, 2000, 100000} {
+		s.LayoutString(Parameters{PxPerEm: fixed.I(px), MaxWidth: 1e6}, "a")
+		g, ok := s.NextGlyph()
+		if !ok {
+			t.Fatalf("%d px: no glyph", px)
+		}
+		if ppem, _, _ := splitGlyphID(g.ID); ppem != fixed.I(px) {
+			t.Errorf("%d px: glyph has size %v", px, ppem)
+		}
+		s.Shape([]Glyph{g})
+	}
+}
+
+// TestAbandonedIteration checks that a layout isn't affected by a previous text
+// whose glyphs were not all read.
+func TestAbandonedIteration(t *testing.T) {
+	s := newGoRegularShaper(t)
+	p := Parameters{PxPerEm: fixed.I(10), MaxWidth: 1000}
+	s.LayoutString(p, "hello")
+	want, _ := s.NextGlyph()
+	s.LayoutString(p, "a\nb")
+	// Stop after the newline.
+	s.NextGlyph()
+	s.NextGlyph()
+	s.LayoutString(p, "hello")
+	got, _ := s.NextGlyph()
+	if got.Flags != want.Flags {
+		t.Errorf("got flags %v, expected %v", got.Flags, want.Flags)
+	}
+}

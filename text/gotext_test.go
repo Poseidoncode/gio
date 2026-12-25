@@ -532,7 +532,7 @@ func TestGlyphIDPacking(t *testing.T) {
 			ppem:      fixed.I(10),
 			faceIndex: 1,
 			gid:       5,
-			expected:  284223755780101,
+			expected:  281485714128901,
 		},
 		{
 			name:      maxPPem.String() + " ppem faceIdx " + strconv.Itoa(math.MaxUint16) + " GID " + fmt.Sprintf("%d", int64(math.MaxUint32)),

@@ -127,7 +127,7 @@ type Glyph struct {
 	// belongs to. If Flags does not contain FlagClusterBreak, this value will
 	// always be zero. The final glyph in the cluster contains the runes count
 	// for the entire cluster.
-	Runes uint16
+	Runes uint32
 	// Flags encode special properties of this glyph.
 	Flags Flags
 }
@@ -295,6 +295,8 @@ func (l *Shaper) LayoutString(params Parameters, str string) {
 func (l *Shaper) reset(align Alignment) {
 	l.line, l.run, l.glyph, l.advance = 0, 0, 0, 0
 	l.done = false
+	// The previous text may not have been iterated to its end.
+	l.brokeParagraph = false
 	l.txt.reset()
 	l.txt.alignment = align
 }
@@ -539,7 +541,7 @@ func (l *Shaper) NextGlyph() (_ Glyph, ok bool) {
 			Ascent:  line.ascent,
 			Descent: line.descent,
 			Advance: g.advance,
-			Runes:   uint16(g.runeCount),
+			Runes:   uint32(g.runeCount),
 			Offset: fixed.Point26_6{
 				X: g.xOffset,
 				Y: g.yOffset,
@@ -575,7 +577,7 @@ func (l *Shaper) NextGlyph() (_ Glyph, ok bool) {
 		if endOfCluster {
 			glyph.Flags |= FlagClusterBreak
 			if run.truncator {
-				glyph.Runes += uint16(l.txt.unreadRuneCount)
+				glyph.Runes += uint32(l.txt.unreadRuneCount)
 			}
 		} else {
 			glyph.Runes = 0
@@ -610,24 +612,29 @@ func (l *Shaper) NextGlyph() (_ Glyph, ok bool) {
 
 const (
 	facebits = 16
-	sizebits = 16
+	sizebits = 24
 	gidbits  = 64 - facebits - sizebits
+
+	// maxPpem is the largest size a GlyphID can hold, just below 262144
+	// pixels per em.
+	maxPpem = 1<<sizebits - 1
+	// emptyGID represents [font.EmptyGlyph] in a GlyphID. Fonts have at
+	// most 65536 glyphs, so it can't be the index of a real glyph.
+	emptyGID = 1<<gidbits - 1
 )
 
 // newGlyphID encodes a face and a glyph id into a GlyphID.
 func newGlyphID(ppem fixed.Int26_6, faceIdx int, gid font.GID) GlyphID {
+	if gid == font.EmptyGlyph {
+		gid = emptyGID
+	}
 	if gid&^((1<<gidbits)-1) != 0 {
 		panic("glyph id out of bounds")
 	}
 	if faceIdx&^((1<<facebits)-1) != 0 {
 		panic("face index out of bounds")
 	}
-	if ppem&^((1<<sizebits)-1) != 0 {
-		panic("ppem out of bounds")
-	}
-	// Mask off the upper 16 bits of ppem. This still allows values up to
-	// 1023.
-	ppem &= ((1 << sizebits) - 1)
+	ppem = min(max(ppem, 0), maxPpem)
 	return GlyphID(faceIdx)<<(gidbits+sizebits) | GlyphID(ppem)<<(gidbits) | GlyphID(gid)
 }
 
@@ -636,6 +643,9 @@ func splitGlyphID(g GlyphID) (fixed.Int26_6, int, font.GID) {
 	faceIdx := int(uint64(g) >> (gidbits + sizebits))
 	ppem := fixed.Int26_6((g & ((1<<sizebits - 1) << gidbits)) >> gidbits)
 	gid := font.GID(g) & (1<<gidbits - 1)
+	if gid == emptyGID {
+		gid = font.EmptyGlyph
+	}
 	return ppem, faceIdx, gid
 }
 
