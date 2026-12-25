@@ -5,8 +5,10 @@ package headless
 import (
 	"image"
 	"image/color"
+	"math"
 	"testing"
 
+	"gioui.org/f32"
 	"gioui.org/internal/f32color"
 	"gioui.org/op"
 	"gioui.org/op/clip"
@@ -133,6 +135,79 @@ func TestNoOps(t *testing.T) {
 	defer release()
 	if err := w.Frame(nil); err != nil {
 		t.Error(err)
+	}
+}
+
+// TestNaNOpacity checks that an opacity that is not a number neither hangs
+// the renderer nor affects operations outside the layer.
+func TestNaNOpacity(t *testing.T) {
+	w, release := newTestWindow(t)
+	defer release()
+
+	red := color.NRGBA{R: 0xff, A: 0xff}
+	green := color.NRGBA{G: 0xff, A: 0xff}
+	blue := color.NRGBA{B: 0xff, A: 0xff}
+	var ops op.Ops
+	paint.Fill(&ops, red)
+	layer := paint.PushOpacity(&ops, float32(math.NaN()))
+	paint.FillShape(&ops, green, clip.Rect(image.Rect(0, 0, 10, 10)).Op())
+	layer.Pop()
+	paint.FillShape(&ops, blue, clip.Rect(image.Rect(20, 20, 40, 40)).Op())
+	if err := w.Frame(&ops); err != nil {
+		t.Fatal(err)
+	}
+	img := image.NewRGBA(image.Rectangle{Max: w.Size()})
+	if err := w.Screenshot(img); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		pos  image.Point
+		want color.NRGBA
+	}{
+		{image.Pt(5, 5), green},
+		{image.Pt(30, 30), blue},
+		{image.Pt(60, 60), red},
+	} {
+		if got := img.RGBAAt(c.pos.X, c.pos.Y); got != f32color.NRGBAToRGBA(c.want) {
+			t.Errorf("got color %v at %v, expected %v", got, c.pos, c.want)
+		}
+	}
+}
+
+// TestRotatedImageSizes checks that a paint operation replayed with the same
+// rotation but a different image size covers the area of its own image.
+func TestRotatedImageSizes(t *testing.T) {
+	w, release := newTestWindow(t)
+	defer release()
+
+	var ops op.Ops
+	macro := op.Record(&ops)
+	paint.PaintOp{}.Add(&ops)
+	call := macro.Stop()
+	col := color.NRGBA{B: 0xff, A: 0xff}
+	for _, size := range []int{10, 60} {
+		img := image.NewNRGBA(image.Rect(0, 0, size, size))
+		for y := range size {
+			for x := range size {
+				img.SetNRGBA(x, y, col)
+			}
+		}
+		rot := f32.AffineId().Rotate(f32.Point{}, math.Pi/4).Offset(f32.Pt(100, 10))
+		trans := op.Affine(rot).Push(&ops)
+		paint.NewImageOp(img).Add(&ops)
+		call.Add(&ops)
+		trans.Pop()
+	}
+	if err := w.Frame(&ops); err != nil {
+		t.Fatal(err)
+	}
+	img := image.NewRGBA(image.Rectangle{Max: w.Size()})
+	if err := w.Screenshot(img); err != nil {
+		t.Fatal(err)
+	}
+	// Inside the large image, outside the small one.
+	if got := img.RGBAAt(100, 60); got != f32color.NRGBAToRGBA(col) {
+		t.Errorf("got color %v, expected %v", got, col)
 	}
 }
 

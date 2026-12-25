@@ -174,7 +174,8 @@ func Fill(ops *op.Ops, c color.NRGBA) {
 // drawn to a separate image. Then, the image is blended on top of
 // the frame, with the opacity used as the blending factor.
 func PushOpacity(o *op.Ops, opacity float32) OpacityStack {
-	if opacity > 1 {
+	// Treat NaN as fully opaque.
+	if !(opacity < 1) {
 		opacity = 1
 	}
 	if opacity < 0 {

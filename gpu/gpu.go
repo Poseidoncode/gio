@@ -174,6 +174,10 @@ type opKey struct {
 	// built into the vertices of a path along with the rest of the
 	// transform.
 	ox, oy float32
+	// size is the size of the image for the clip path of a transformed
+	// paint operation. The operation doesn't determine it, because the
+	// same operation may be replayed with different images.
+	size image.Point
 	ops.Key
 }
 
@@ -1042,8 +1046,9 @@ loop:
 
 		case ops.TypePushOpacity:
 			opacity := ops.DecodeOpacity(encOp.Data)
-			d.opacityPush = append(d.opacityPush, opacity < 1)
-			if opacity >= 1 {
+			layer := opacity < 1
+			d.opacityPush = append(d.opacityPush, layer)
+			if !layer {
 				// Drawing into a layer only to copy it back unchanged
 				// costs a render pass and a texture.
 				break
@@ -1141,8 +1146,9 @@ loop:
 			// TODO: Find a tighter bound.
 			inf := float32(1e6)
 			dst := f32.Rect(-inf, -inf, inf, inf)
+			var sz image.Point
 			if state.matType == materialTexture {
-				sz := state.image.src.Rect.Size()
+				sz = state.image.src.Rect.Size()
 				dst = f32.Rectangle{Max: layout.FPt(sz)}
 			}
 			clipData, bnd, partialTrans := d.boundsForTransformedRect(dst, t)
@@ -1157,7 +1163,7 @@ loop:
 			if clipData != nil {
 				// The paint operation is sheared or rotated, add a clip path representing
 				// this transformed rectangle.
-				k := opKey{Key: encOp.Key}
+				k := opKey{Key: encOp.Key, size: sz}
 				k = k.SetTransform(t)
 				d.addClipPath(&state, clipData, k, bnd, off)
 			}
