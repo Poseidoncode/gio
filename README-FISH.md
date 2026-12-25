@@ -5,7 +5,7 @@ library. It keeps the module path `gioui.org`, so a program can use it in
 place of stock Gio with one line in its own `go.mod`:
 
 ```
-replace gioui.org => github.com/OWNER/gio v0.10.3-fish.1
+replace gioui.org => github.com/Poseidoncode/gio v0.10.3-fish.1
 ```
 
 Every package that uses Gio in that program, Fish or not, then uses this
