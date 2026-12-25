@@ -67,6 +67,7 @@ type renderer struct {
 	layers        packer
 	layerFBOs     fboSet
 	batch         batcher
+	images        imageAtlas
 }
 
 type drawOps struct {
@@ -537,6 +538,7 @@ func (r *renderer) release() {
 	r.blitter.release()
 	r.layerFBOs.delete(r.ctx, 0)
 	r.batch.release()
+	r.images.release()
 }
 
 func newBlitter(ctx driver.Device) *blitter {
@@ -1253,6 +1255,10 @@ func (d *drawState) materialFor(rect f32.Rectangle, off f32.Point, partTrans f32
 }
 
 func (r *renderer) uploadImages(cache *textureCache, ops []imageOp) {
+	if atlasImages {
+		r.uploadImagesAtlas(cache, ops)
+		return
+	}
 	for i := range ops {
 		img := &ops[i]
 		m := img.material
