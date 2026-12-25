@@ -82,9 +82,10 @@ type Ops struct {
 
 // MacroOp records a list of operations for later use.
 type MacroOp struct {
-	ops *ops.Ops
-	id  ops.StackID
-	pc  ops.PC
+	ops   *ops.Ops
+	id    ops.StackID
+	pc    ops.PC
+	input uint32
 }
 
 // CallOp invokes the operations recorded by Record.
@@ -93,6 +94,8 @@ type CallOp struct {
 	ops   *ops.Ops
 	start ops.PC
 	end   ops.PC
+	// pure is set when the recording holds nothing input routing needs.
+	pure bool
 }
 
 // InvalidateCmd requests a redraw at the given time. Use
@@ -112,6 +115,7 @@ type TransformStack struct {
 	id      ops.StackID
 	macroID uint32
 	ops     *ops.Ops
+	mark    ops.InputMark
 }
 
 // Defer executes c after all other operations have completed, including
@@ -135,6 +139,7 @@ func Defer(o *Ops, c CallOp) {
 	// wrapped macro.
 	data := ops.Write(&o.Internal, ops.TypeDeferLen)
 	data[0] = byte(ops.TypeDefer)
+	ops.MarkInput(&o.Internal)
 	c.Add(o)
 }
 
@@ -151,6 +156,7 @@ func Record(o *Ops) MacroOp {
 		id:  ops.PushMacro(&o.Internal),
 		pc:  ops.PCFor(&o.Internal),
 	}
+	m.input = ops.InputSeq(m.ops)
 	// Reserve room for a macro definition. Updated in Stop.
 	data := ops.Write(m.ops, ops.TypeMacroLen)
 	data[0] = byte(ops.TypeMacro)
@@ -167,6 +173,7 @@ func (m MacroOp) Stop() CallOp {
 		// Skip macro header.
 		start: m.pc.Add(ops.TypeMacro),
 		end:   ops.PCFor(m.ops),
+		pure:  ops.InputSeq(m.ops) == m.input,
 	}
 }
 
@@ -177,7 +184,7 @@ func (c CallOp) Add(o *Ops) {
 	if c.ops == nil {
 		return
 	}
-	ops.AddCall(&o.Internal, c.ops, c.start, c.end)
+	ops.AddCallPure(&o.Internal, c.ops, c.start, c.end, c.pure)
 }
 
 // Offset converts an offset to a TransformOp.
@@ -196,7 +203,7 @@ func Affine(a f32.Affine2D) TransformOp {
 func (t TransformOp) Push(o *Ops) TransformStack {
 	id, macroID := ops.PushOp(&o.Internal, ops.TransStack)
 	t.add(o, true)
-	return TransformStack{ops: &o.Internal, id: id, macroID: macroID}
+	return TransformStack{ops: &o.Internal, id: id, macroID: macroID, mark: ops.MarkTransform(&o.Internal)}
 }
 
 // Add is like Push except it doesn't push the current transformation to the
@@ -210,6 +217,8 @@ func (t TransformOp) add(o *Ops, push bool) {
 	data[0] = byte(ops.TypeTransform)
 	if push {
 		data[1] = 1
+	} else {
+		ops.MarkInput(&o.Internal)
 	}
 	bo := binary.LittleEndian
 	a, b, c, d, e, f := t.t.Elems()
@@ -225,6 +234,7 @@ func (t TransformStack) Pop() {
 	ops.PopOp(t.ops, ops.TransStack, t.id, t.macroID)
 	data := ops.Write(t.ops, ops.TypePopTransformLen)
 	data[0] = byte(ops.TypePopTransform)
+	ops.EndTransform(t.ops, t.mark)
 }
 
 func (InvalidateCmd) ImplementsCommand() {}

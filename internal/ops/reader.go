@@ -13,7 +13,70 @@ type Reader struct {
 	ops       *Ops
 	deferOps  Ops
 	deferDone bool
+
+	// Calls makes Decode return macro calls instead of entering them.
+	// After a call is returned, Enter descends into it; otherwise
+	// decoding continues after the call.
+	Calls bool
+	call  macroOp
+
+	// limit, when set, ends decoding at the end of one macro.
+	limit    *PC
+	sawDefer bool
 }
+
+// CallKey identifies the operations a macro call runs. It changes when
+// the called operations are reset, so it is safe to cache facts about
+// them.
+type CallKey struct {
+	ops        *Ops
+	start, end PC
+	version    uint32
+}
+
+// Ops returns the operations the reader was reset to.
+func (r *Reader) Ops() *Ops {
+	if len(r.stack) > 0 {
+		return r.stack[0].ops
+	}
+	return r.ops
+}
+
+// LastCall returns the key of the call Decode returned last.
+func (r *Reader) LastCall() CallKey {
+	return CallKey{ops: r.call.ops, start: r.call.start, end: r.call.end, version: r.call.ops.version}
+}
+
+// Ops returns the list of operations a call runs.
+func (k CallKey) Ops() *Ops { return k.ops }
+
+// Skip continues decoding at pc, which must be in the operations
+// being decoded and not inside a macro that has not been entered.
+func (r *Reader) Skip(pc PC) { r.pc = pc }
+
+// Enter descends into the call Decode returned last.
+func (r *Reader) Enter() {
+	r.stack = append(r.stack, macro{ops: r.ops, retPC: r.pc, endPC: r.call.end})
+	r.ops = r.call.ops
+	r.pc = r.call.start
+}
+
+// ResetCall makes the reader decode only the operations of the macro
+// identified by k, with nested calls entered.
+func (r *Reader) ResetCall(k CallKey) {
+	r.ResetAt(k.ops, k.start)
+	end := k.end
+	r.limit = &end
+	// A frame for the macro itself, as when it is called, so that
+	// operations that need their enclosing macro find it.
+	r.stack = append(r.stack, macro{ops: k.ops, retPC: end, endPC: end})
+	r.sawDefer = false
+	r.Calls = false
+}
+
+// SawDefer reports whether a deferred call was decoded since the last
+// reset.
+func (r *Reader) SawDefer() bool { return r.sawDefer }
 
 // EncodedOp represents an encoded op returned by
 // Reader.
@@ -73,6 +136,8 @@ func (r *Reader) ResetAt(ops *Ops, pc PC) {
 	r.deferDone = false
 	r.pc = pc
 	r.ops = ops
+	r.limit = nil
+	r.sawDefer = false
 }
 
 func (r *Reader) Decode() (EncodedOp, bool) {
@@ -89,6 +154,9 @@ func (r *Reader) Decode() (EncodedOp, bool) {
 				r.stack = r.stack[:len(r.stack)-1]
 				continue
 			}
+		}
+		if r.limit != nil && len(r.stack) == 0 && r.pc == *r.limit {
+			return EncodedOp{}, false
 		}
 		data := r.ops.data
 		data = data[r.pc.data:]
@@ -111,6 +179,7 @@ func (r *Reader) Decode() (EncodedOp, bool) {
 		refs = refs[:nrefs]
 		switch t {
 		case TypeDefer:
+			r.sawDefer = true
 			deferring = true
 			r.pc.data += n
 			r.pc.refs += nrefs
@@ -139,6 +208,11 @@ func (r *Reader) Decode() (EncodedOp, bool) {
 			retPC := r.pc
 			retPC.data += n
 			retPC.refs += nrefs
+			if r.Calls {
+				r.call = op
+				r.pc = retPC
+				return EncodedOp{Key: key, Data: data, Refs: refs}, true
+			}
 			r.stack = append(r.stack, macro{
 				ops:   r.ops,
 				retPC: retPC,

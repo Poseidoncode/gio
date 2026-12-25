@@ -42,22 +42,26 @@ type EnabledOp bool
 func (l LabelOp) Add(o *op.Ops) {
 	data := ops.Write1String(&o.Internal, ops.TypeSemanticLabelLen, string(l))
 	data[0] = byte(ops.TypeSemanticLabel)
+	ops.MarkInput(&o.Internal)
 }
 
 func (d DescriptionOp) Add(o *op.Ops) {
 	data := ops.Write1String(&o.Internal, ops.TypeSemanticDescLen, string(d))
 	data[0] = byte(ops.TypeSemanticDesc)
+	ops.MarkInput(&o.Internal)
 }
 
 func (c ClassOp) Add(o *op.Ops) {
 	data := ops.Write(&o.Internal, ops.TypeSemanticClassLen)
 	data[0] = byte(ops.TypeSemanticClass)
+	ops.MarkInput(&o.Internal)
 	data[1] = byte(c)
 }
 
 func (s SelectedOp) Add(o *op.Ops) {
 	data := ops.Write(&o.Internal, ops.TypeSemanticSelectedLen)
 	data[0] = byte(ops.TypeSemanticSelected)
+	ops.MarkInput(&o.Internal)
 	if s {
 		data[1] = 1
 	}
@@ -66,6 +70,7 @@ func (s SelectedOp) Add(o *op.Ops) {
 func (e EnabledOp) Add(o *op.Ops) {
 	data := ops.Write(&o.Internal, ops.TypeSemanticEnabledLen)
 	data[0] = byte(ops.TypeSemanticEnabled)
+	ops.MarkInput(&o.Internal)
 	if e {
 		data[1] = 1
 	}

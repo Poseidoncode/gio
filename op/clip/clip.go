@@ -30,6 +30,7 @@ type Stack struct {
 	ops     *ops.Ops
 	id      ops.StackID
 	macroID uint32
+	mark    ops.InputMark
 }
 
 var pathSeed maphash.Seed
@@ -43,7 +44,7 @@ func init() {
 func (p Op) Push(o *op.Ops) Stack {
 	id, macroID := ops.PushOp(&o.Internal, ops.ClipStack)
 	p.add(o)
-	return Stack{ops: &o.Internal, id: id, macroID: macroID}
+	return Stack{ops: &o.Internal, id: id, macroID: macroID, mark: ops.MarkClip(&o.Internal)}
 }
 
 func (p Op) add(o *op.Ops) {
@@ -107,6 +108,7 @@ func (s Stack) Pop() {
 	ops.PopOp(s.ops, ops.ClipStack, s.id, s.macroID)
 	data := ops.Write(s.ops, ops.TypePopClipLen)
 	data[0] = byte(ops.TypePopClip)
+	ops.EndClip(s.ops, s.mark)
 }
 
 type PathSpec struct {

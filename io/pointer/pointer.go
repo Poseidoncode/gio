@@ -241,6 +241,7 @@ func (p PassOp) Push(o *op.Ops) PassStack {
 	id, mid := ops.PushOp(&o.Internal, ops.PassStack)
 	data := ops.Write(&o.Internal, ops.TypePassLen)
 	data[0] = byte(ops.TypePass)
+	ops.MarkInput(&o.Internal)
 	return PassStack{ops: &o.Internal, id: id, macroID: mid}
 }
 
@@ -248,11 +249,13 @@ func (p PassStack) Pop() {
 	ops.PopOp(p.ops, ops.PassStack, p.id, p.macroID)
 	data := ops.Write(p.ops, ops.TypePopPassLen)
 	data[0] = byte(ops.TypePopPass)
+	ops.MarkInput(p.ops)
 }
 
 func (op Cursor) Add(o *op.Ops) {
 	data := ops.Write(&o.Internal, ops.TypeCursorLen)
 	data[0] = byte(ops.TypeCursor)
+	ops.MarkInput(&o.Internal)
 	data[1] = byte(op)
 }
 

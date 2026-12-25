@@ -121,6 +121,19 @@ type pointerCollector struct {
 	q         *pointerQueue
 	state     collectState
 	nodeStack []int
+	// clips is the stack of clip areas pushed by clip operations. Most
+	// clips only bound drawing, such as the shape of a filled rectangle,
+	// and never hold an input handler, so an area is created for a clip
+	// only when something inside it needs one. This keeps the hit tree
+	// small and makes collecting a frame's operations much cheaper.
+	clips []lazyArea
+}
+
+type lazyArea struct {
+	kind         areaKind
+	bounds       image.Rectangle
+	trans        f32.Affine2D
+	materialized bool
 }
 
 type semanticContent struct {
@@ -148,6 +161,7 @@ func (c *pointerCollector) resetState() {
 		t: f32.AffineId(),
 	}
 	c.nodeStack = c.nodeStack[:0]
+	c.clips = c.clips[:0]
 	// Pop every node except the root.
 	if len(c.q.hitTree) > 0 {
 		c.state.nodePlusOne = 0 + 1
@@ -163,11 +177,27 @@ func (c *pointerCollector) clip(op ops.ClipOp) {
 	if op.Shape == ops.Ellipse {
 		kind = areaEllipse
 	}
-	c.pushArea(kind, op.Bounds)
+	c.clips = append(c.clips, lazyArea{kind: kind, bounds: op.Bounds, trans: c.state.t})
+}
+
+// materialize creates the areas of the clips that don't have one yet.
+func (c *pointerCollector) materialize() {
+	i := len(c.clips)
+	for i > 0 && !c.clips[i-1].materialized {
+		i--
+	}
+	for ; i < len(c.clips); i++ {
+		a := &c.clips[i]
+		t := c.state.t
+		c.state.t = a.trans
+		c.pushArea(a.kind, a.bounds)
+		c.state.t = t
+		a.materialized = true
+	}
 }
 
 func (c *pointerCollector) pushArea(kind areaKind, bounds image.Rectangle) {
-	parentID := c.currentArea()
+	parentID := c.rawCurrentArea()
 	areaID := len(c.q.areas)
 	areaOp := areaOp{kind: kind, rect: bounds}
 	if parentID != -1 {
@@ -198,6 +228,13 @@ func (c *pointerCollector) pushArea(kind areaKind, bounds image.Rectangle) {
 }
 
 func (c *pointerCollector) popArea() {
+	if n := len(c.clips); n > 0 {
+		a := c.clips[n-1]
+		c.clips = c.clips[:n-1]
+		if !a.materialized {
+			return
+		}
+	}
 	n := len(c.nodeStack)
 	c.state.nodePlusOne = c.nodeStack[n-1] + 1
 	c.nodeStack = c.nodeStack[:n-1]
@@ -212,6 +249,14 @@ func (c *pointerCollector) popPass() {
 }
 
 func (c *pointerCollector) currentArea() int {
+	if n := len(c.clips); n > 0 && !c.clips[n-1].materialized {
+		c.materialize()
+	}
+	return c.rawCurrentArea()
+}
+
+// rawCurrentArea is currentArea without creating pending clip areas.
+func (c *pointerCollector) rawCurrentArea() int {
 	if i := c.state.nodePlusOne - 1; i != -1 {
 		n := c.q.hitTree[i]
 		return n.area

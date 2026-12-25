@@ -46,6 +46,12 @@ type Router struct {
 	// and events for the current frame.
 	changes []stateChange
 	reader  ops.Reader
+	// macros caches, for macros recorded outside the frame, whether they
+	// hold anything input routing needs, so cached drawings such as text
+	// are skipped instead of decoded every frame.
+	macros     map[ops.CallKey]*macroSummary
+	macroFrame int
+	scan       ops.Reader
 	// InvalidateCmd summary.
 	wakeup     bool
 	wakeupTime time.Time
@@ -374,6 +380,7 @@ func (q *Router) Frame(frame *op.Ops) {
 		ops = &frame.Internal
 	}
 	q.reader.Reset(ops)
+	q.reader.Calls = true
 	q.collect()
 	for k, h := range q.handlers {
 		if !h.active {
@@ -792,6 +799,15 @@ func (q *Router) collect() {
 	kq := &q.key.queue
 	q.key.queue.Reset()
 	t := f32.AffineId()
+	root := q.reader.Ops()
+	q.macroFrame++
+	if q.macroFrame%64 == 0 {
+		for k, m := range q.macros {
+			if q.macroFrame-m.used > 64 {
+				delete(q.macros, k)
+			}
+		}
+	}
 	for encOp, ok := q.reader.Decode(); ok; encOp, ok = q.reader.Decode() {
 		switch ops.OpType(encOp.Data[0]) {
 		case ops.TypeSave:
@@ -809,12 +825,43 @@ func (q *Router) collect() {
 			pc.setTrans(t)
 
 		case ops.TypeClip:
+			if end, ok := ops.ClipSkip(encOp.Data); ok {
+				// Only drawing up to and including its pop.
+				q.reader.Skip(end)
+				break
+			}
 			var op ops.ClipOp
 			op.Decode(encOp.Data)
 			pc.clip(op)
 		case ops.TypePopClip:
 			pc.popArea()
+		case ops.TypeCall:
+			if ops.CallPure(encOp.Data) {
+				// Only drawing with balanced transforms.
+				break
+			}
+			k := q.reader.LastCall()
+			if k.Ops() == root {
+				// Recorded this frame: nothing to reuse.
+				q.reader.Enter()
+				break
+			}
+			sum := q.macroSummary(k)
+			if sum.relevant {
+				q.reader.Enter()
+				break
+			}
+			// Replay its clips and semantics, then apply its net
+			// transform and move on.
+			q.replay(sum, t)
+			t = t.Mul(sum.trans)
+			pc.setTrans(t)
 		case ops.TypeTransform:
+			if end, ok := ops.TransformSkip(encOp.Data); ok {
+				// Only drawing up to and including its pop.
+				q.reader.Skip(end)
+				break
+			}
 			t2, push := ops.DecodeTransform(encOp.Data)
 			if push {
 				q.transStack = append(q.transStack, t)
@@ -903,3 +950,169 @@ func (s SemanticGestures) String() string {
 }
 
 func (SystemEvent) ImplementsEvent() {}
+
+// macroSummary describes the effect of a macro on input routing.
+type macroSummary struct {
+	// relevant is set if the macro holds input, cursor or other routing
+	// operations that must be collected in full, defers operations, or
+	// leaves clips or transforms unbalanced.
+	relevant bool
+	// trans is the net transform the macro applies.
+	trans f32.Affine2D
+	// prog lists the clips and semantic operations of a macro that is not
+	// relevant, with paint-only clips dropped, so that collecting the
+	// macro replays a few operations instead of decoding all of them.
+	// Text drawn through widget.Label, for example, reduces to one clip
+	// and its semantic label.
+	prog    []progOp
+	used    int
+	scanned bool
+}
+
+type progOp struct {
+	typ   ops.OpType
+	kind  areaKind
+	rect  image.Rectangle
+	trans f32.Affine2D
+	str   string
+	flag  bool
+	class semantic.ClassOp
+}
+
+func (q *Router) macroSummary(k ops.CallKey) *macroSummary {
+	m, ok := q.macros[k]
+	if ok && m.scanned {
+		m.used = q.macroFrame
+		return m
+	}
+	if !ok {
+		// Summarize only macros that are called again in a later frame,
+		// not ones recorded and called once, such as a whole frame.
+		if q.macros == nil {
+			q.macros = make(map[ops.CallKey]*macroSummary)
+		}
+		m = &macroSummary{relevant: true, used: q.macroFrame}
+		q.macros[k] = m
+		return m
+	}
+	if m.used == q.macroFrame {
+		return m
+	}
+	*m = macroSummary{trans: f32.AffineId(), used: q.macroFrame, scanned: true}
+	r := &q.scan
+	r.ResetCall(k)
+	r.Calls = true
+	var stack []f32.Affine2D
+	// open holds, for each open clip, its index in prog and whether
+	// anything relevant was added inside it.
+	type openClip struct {
+		at   int
+		used bool
+	}
+	var open []openClip
+	mark := func() {
+		for i := range open {
+			open[i].used = true
+		}
+	}
+scan:
+	for enc, ok := r.Decode(); ok; enc, ok = r.Decode() {
+		switch ops.OpType(enc.Data[0]) {
+		case ops.TypeCall:
+			if !ops.CallPure(enc.Data) {
+				r.Enter()
+			}
+		case ops.TypeTransform:
+			if end, ok := ops.TransformSkip(enc.Data); ok {
+				r.Skip(end)
+				break
+			}
+			t2, push := ops.DecodeTransform(enc.Data)
+			if push {
+				stack = append(stack, m.trans)
+			}
+			m.trans = m.trans.Mul(t2)
+		case ops.TypePopTransform:
+			if len(stack) == 0 {
+				m.relevant = true
+				break scan
+			}
+			m.trans = stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+		case ops.TypeClip:
+			if end, ok := ops.ClipSkip(enc.Data); ok {
+				r.Skip(end)
+				break
+			}
+			var op ops.ClipOp
+			op.Decode(enc.Data)
+			kind := areaRect
+			if op.Shape == ops.Ellipse {
+				kind = areaEllipse
+			}
+			open = append(open, openClip{at: len(m.prog)})
+			m.prog = append(m.prog, progOp{typ: ops.TypeClip, kind: kind, rect: op.Bounds, trans: m.trans})
+		case ops.TypePopClip:
+			if len(open) == 0 {
+				m.relevant = true
+				break scan
+			}
+			c := open[len(open)-1]
+			open = open[:len(open)-1]
+			if c.used {
+				m.prog = append(m.prog, progOp{typ: ops.TypePopClip})
+			} else {
+				m.prog = m.prog[:c.at] // a paint-only clip
+			}
+		case ops.TypeSemanticLabel:
+			mark()
+			m.prog = append(m.prog, progOp{typ: ops.TypeSemanticLabel, str: *enc.Refs[0].(*string)})
+		case ops.TypeSemanticDesc:
+			mark()
+			m.prog = append(m.prog, progOp{typ: ops.TypeSemanticDesc, str: *enc.Refs[0].(*string)})
+		case ops.TypeSemanticClass:
+			mark()
+			m.prog = append(m.prog, progOp{typ: ops.TypeSemanticClass, class: semantic.ClassOp(enc.Data[1])})
+		case ops.TypeSemanticSelected:
+			mark()
+			m.prog = append(m.prog, progOp{typ: ops.TypeSemanticSelected, flag: enc.Data[1] != 0})
+		case ops.TypeSemanticEnabled:
+			mark()
+			m.prog = append(m.prog, progOp{typ: ops.TypeSemanticEnabled, flag: enc.Data[1] != 0})
+		case ops.TypeSave, ops.TypeLoad, ops.TypeInput, ops.TypePass, ops.TypePopPass,
+			ops.TypeCursor, ops.TypeActionInput, ops.TypeKeyInputHint:
+			m.relevant = true
+			break scan
+		}
+	}
+	if r.SawDefer() || len(open) != 0 || len(stack) != 0 {
+		m.relevant = true
+	}
+	if m.relevant {
+		m.prog = nil
+	}
+	return m
+}
+
+// replay collects a macro from its summary, with t its starting transform.
+func (q *Router) replay(m *macroSummary, t f32.Affine2D) {
+	pc := &q.pointer.collector
+	for _, o := range m.prog {
+		switch o.typ {
+		case ops.TypeClip:
+			pc.clips = append(pc.clips, lazyArea{kind: o.kind, bounds: o.rect, trans: t.Mul(o.trans)})
+		case ops.TypePopClip:
+			pc.popArea()
+		case ops.TypeSemanticLabel:
+			pc.semanticLabel(o.str)
+		case ops.TypeSemanticDesc:
+			pc.semanticDesc(o.str)
+		case ops.TypeSemanticClass:
+			pc.semanticClass(o.class)
+		case ops.TypeSemanticSelected:
+			pc.semanticSelected(o.flag)
+		case ops.TypeSemanticEnabled:
+			pc.semanticEnabled(o.flag)
+		}
+	}
+}

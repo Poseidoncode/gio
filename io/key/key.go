@@ -251,6 +251,7 @@ func (h InputHintOp) Add(o *op.Ops) {
 	}
 	data := ops.Write1(&o.Internal, ops.TypeKeyInputHintLen, h.Tag)
 	data[0] = byte(ops.TypeKeyInputHint)
+	ops.MarkInput(&o.Internal)
 	data[1] = byte(h.Hint)
 }
 

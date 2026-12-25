@@ -43,6 +43,7 @@ const (
 func (op ActionInputOp) Add(o *op.Ops) {
 	data := ops.Write(&o.Internal, ops.TypeActionInputLen)
 	data[0] = byte(ops.TypeActionInput)
+	ops.MarkInput(&o.Internal)
 	data[1] = byte(op)
 }
 

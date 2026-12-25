@@ -30,4 +30,5 @@ func Op(o *op.Ops, tag Tag) {
 	}
 	data := ops.Write1(&o.Internal, ops.TypeInputLen, tag)
 	data[0] = byte(ops.TypeInput)
+	ops.MarkInput(&o.Internal)
 }

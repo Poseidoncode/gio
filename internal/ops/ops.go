@@ -38,7 +38,91 @@ type Ops struct {
 
 	macroStack stack
 	stacks     [_StackKind]stack
+
+	// inputSeq counts operations that matter to input routing: input,
+	// cursor, semantic, state and deferred operations, calls that are
+	// not pure and transforms that are not pushed. A clip whose push and
+	// pop see the same count holds only drawing, and its pop records
+	// that in the clip operation so routing can skip it.
+	inputSeq uint32
 }
+
+// MarkInput records that an operation that matters to input routing was
+// added.
+func MarkInput(o *Ops) { o.inputSeq++ }
+
+// InputMark is a snapshot of an Ops taken when a clip is pushed.
+type InputMark struct {
+	seq, trans uint32
+	clipAt     uint32
+}
+
+// MarkClip snapshots o right after a clip operation was written.
+func MarkClip(o *Ops) InputMark {
+	return InputMark{seq: o.inputSeq, trans: o.stacks[TransStack].currentID, clipAt: uint32(len(o.data)) - TypeClipLen}
+}
+
+// InputSeq returns the input count, for detecting macros that only draw.
+func InputSeq(o *Ops) uint32 { return o.inputSeq }
+
+// EndClip is called after the pop of a clip pushed when m was taken. If
+// nothing between the push and the pop matters to input routing, it
+// records in the clip operation where its pop ends.
+func EndClip(o *Ops, m InputMark) {
+	if m.seq != o.inputSeq || m.trans != o.stacks[TransStack].currentID {
+		return
+	}
+	end := PCFor(o)
+	data := o.data[m.clipAt:]
+	if len(data) < TypeClipLen || OpType(data[0]) != TypeClip {
+		return
+	}
+	bo := binary.LittleEndian
+	bo.PutUint32(data[19:], end.data)
+	bo.PutUint32(data[23:], end.refs)
+}
+
+// MarkTransform snapshots o right after a pushed transform was written.
+func MarkTransform(o *Ops) InputMark {
+	return InputMark{seq: o.inputSeq, trans: o.stacks[ClipStack].currentID, clipAt: uint32(len(o.data)) - TypeTransformLen}
+}
+
+// EndTransform is called after the pop of a transform pushed when m was
+// taken. If nothing in between matters to input routing, it records in
+// the transform operation where its pop ends.
+func EndTransform(o *Ops, m InputMark) {
+	if m.seq != o.inputSeq || m.trans != o.stacks[ClipStack].currentID {
+		return
+	}
+	end := PCFor(o)
+	data := o.data[m.clipAt:]
+	if len(data) < TypeTransformLen || OpType(data[0]) != TypeTransform {
+		return
+	}
+	bo := binary.LittleEndian
+	bo.PutUint32(data[26:], end.data)
+	bo.PutUint32(data[30:], end.refs)
+}
+
+// TransformSkip returns where the pop of a pushed transform ends, if
+// everything in between is drawing.
+func TransformSkip(data []byte) (PC, bool) {
+	bo := binary.LittleEndian
+	pc := PC{data: bo.Uint32(data[26:]), refs: bo.Uint32(data[30:])}
+	return pc, pc.data != 0
+}
+
+// ClipSkip returns where the pop of a clip operation ends, if the clip
+// holds only drawing.
+func ClipSkip(data []byte) (PC, bool) {
+	bo := binary.LittleEndian
+	pc := PC{data: bo.Uint32(data[19:]), refs: bo.Uint32(data[23:])}
+	return pc, pc.data != 0
+}
+
+// CallPure reports whether a call operation runs only drawing, with
+// balanced transforms.
+func CallPure(data []byte) bool { return data[17] == 1 }
 
 type OpType byte
 
@@ -124,9 +208,9 @@ const (
 
 const (
 	TypeMacroLen            = 1 + 4 + 4
-	TypeCallLen             = 1 + 4 + 4 + 4 + 4
+	TypeCallLen             = 1 + 4 + 4 + 4 + 4 + 1
 	TypeDeferLen            = 1
-	TypeTransformLen        = 1 + 1 + 4*6
+	TypeTransformLen        = 1 + 1 + 4*6 + 4 + 4
 	TypePopTransformLen     = 1
 	TypePushOpacityLen      = 1 + 4
 	TypePopOpacityLen       = 1
@@ -142,7 +226,7 @@ const (
 	TypeSaveLen             = 1 + 4
 	TypeLoadLen             = 1 + 4
 	TypeAuxLen              = 1
-	TypeClipLen             = 1 + 4*4 + 1 + 1
+	TypeClipLen             = 1 + 4*4 + 1 + 1 + 4 + 4
 	TypePopClipLen          = 1
 	TypeCursorLen           = 2
 	TypePathLen             = 8 + 1
@@ -183,6 +267,7 @@ func Reset(o *Ops) {
 	o.refs = o.refs[:0]
 	o.stringRefs = o.stringRefs[:0]
 	o.nextStateID = 0
+	o.inputSeq = 0
 	o.version++
 }
 
@@ -236,7 +321,19 @@ func FillMacro(o *Ops, startPC PC) {
 }
 
 func AddCall(o *Ops, callOps *Ops, pc PC, end PC) {
+	AddCallPure(o, callOps, pc, end, false)
+}
+
+// AddCallPure is like AddCall, and pure marks a call whose operations
+// matter nothing to input routing.
+func AddCallPure(o *Ops, callOps *Ops, pc PC, end PC, pure bool) {
+	if !pure {
+		MarkInput(o)
+	}
 	data := Write1(o, TypeCallLen, callOps)
+	if pure {
+		data[17] = 1
+	}
 	data[0] = byte(TypeCall)
 	bo := binary.LittleEndian
 	bo.PutUint32(data[1:], uint32(pc.data))
@@ -324,6 +421,7 @@ func Save(o *Ops) StateOp {
 	bo := binary.LittleEndian
 	data := Write(o, TypeSaveLen)
 	data[0] = byte(TypeSave)
+	MarkInput(o)
 	bo.PutUint32(data[1:], uint32(s.id))
 	return s
 }
@@ -334,6 +432,7 @@ func (s StateOp) Load() {
 	bo := binary.LittleEndian
 	data := Write(s.ops, TypeLoadLen)
 	data[0] = byte(TypeLoad)
+	MarkInput(s.ops)
 	bo.PutUint32(data[1:], uint32(s.id))
 }
 
