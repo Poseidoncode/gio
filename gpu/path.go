@@ -97,6 +97,31 @@ type fboSet struct {
 type FBO struct {
 	size image.Point
 	tex  driver.Texture
+	// oversized counts the consecutive frames in which the texture was much
+	// larger than necessary, and need is the largest size in those frames.
+	oversized int
+	need      image.Point
+}
+
+const (
+	// fboShrinkWaste is how many times larger than necessary the area of a
+	// texture must be before it is replaced by a smaller one.
+	fboShrinkWaste = 4
+	// fboShrinkFrames is the number of consecutive frames it must be too large.
+	fboShrinkFrames = 120
+)
+
+// shouldShrink records that the next frame needs size sz, and reports whether
+// the texture has been too large for long enough to replace it. If so, the
+// texture should have the size f.need.
+func (f *FBO) shouldShrink(sz image.Point) bool {
+	need := image.Pt(max(f.need.X, sz.X), max(f.need.Y, sz.Y))
+	if f.size.X*f.size.Y <= fboShrinkWaste*need.X*need.Y {
+		f.oversized, f.need = 0, image.Point{}
+		return false
+	}
+	f.oversized, f.need = f.oversized+1, need
+	return f.oversized >= fboShrinkFrames
 }
 
 type pathData struct {
@@ -258,11 +283,13 @@ func (s *fboSet) resize(ctx driver.Device, format driver.TextureFormat, sizes []
 	// Resize fbos.
 	for i, sz := range sizes {
 		f := &s.fbos[i]
-		// Resizing or recreating FBOs can introduce rendering stalls.
-		// Avoid if the space waste is not too high.
+		// Resizing or recreating FBOs can introduce rendering stalls, so
+		// shrink only when much space was wasted for many frames.
 		resize := sz.X > f.size.X || sz.Y > f.size.Y
-		waste := float32(sz.X*sz.Y) / float32(f.size.X*f.size.Y)
-		resize = resize || waste > 1.2
+		if !resize && f.shouldShrink(sz) {
+			resize = true
+			sz = f.need
+		}
 		if resize {
 			if f.tex != nil {
 				f.tex.Release()
@@ -281,8 +308,7 @@ func (s *fboSet) resize(ctx driver.Device, format driver.TextureFormat, sizes []
 			if err != nil {
 				panic(err)
 			}
-			f.size = sz
-			f.tex = tex
+			*f = FBO{size: sz, tex: tex}
 		}
 	}
 	// Delete extra fbos.

@@ -249,6 +249,7 @@ func (b *Backend) EndFrame() {
 func (b *Backend) Caps() driver.Caps {
 	return driver.Caps{
 		MaxTextureSize: 4096,
+		MaxImageSize:   vk.MaxImageDimension2D(b.physDev),
 		Features:       b.caps,
 	}
 }

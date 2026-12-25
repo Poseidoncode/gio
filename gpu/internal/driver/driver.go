@@ -111,7 +111,12 @@ type Caps struct {
 	// corner. The OpenGL driver returns true.
 	BottomLeftOrigin bool
 	Features         Features
-	MaxTextureSize   int
+	// MaxTextureSize is the largest width and height of textures that hold
+	// many images or paths.
+	MaxTextureSize int
+	// MaxImageSize is the largest width and height of any texture. It is at
+	// least MaxTextureSize; zero means MaxTextureSize.
+	MaxImageSize int
 }
 
 type VertexShader interface {

@@ -909,6 +909,14 @@ func EnumeratePhysicalDevices(inst Instance) ([]PhysicalDevice, error) {
 	return devs, nil
 }
 
+// MaxImageDimension2D returns the largest width and height of images
+// supported by the device.
+func MaxImageDimension2D(pd PhysicalDevice) int {
+	var props C.VkPhysicalDeviceProperties
+	C.vkGetPhysicalDeviceProperties(funcs.vkGetPhysicalDeviceProperties, pd, &props)
+	return int(props.limits.maxImageDimension2D)
+}
+
 func ChoosePhysicalDevice(inst Instance, surf Surface) (PhysicalDevice, int, error) {
 	devs, err := EnumeratePhysicalDevices(inst)
 	if err != nil {

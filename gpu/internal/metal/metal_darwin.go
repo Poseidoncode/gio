@@ -18,6 +18,7 @@ import (
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <Metal/Metal.h>
+#include <TargetConditionals.h>
 
 typedef struct {
 	void *addr;
@@ -298,6 +299,20 @@ static void blitEncCopyBufferToBuffer(CFTypeRef blitEncRef, CFTypeRef srcRef, CF
 			destinationOffset:dstOff
 						 size:size];
 	}
+}
+
+static NSUInteger maxTextureSize(CFTypeRef devRef) {
+#if TARGET_OS_OSX
+	return 16384;
+#else
+	id<MTLDevice> dev = (__bridge id<MTLDevice>)devRef;
+	if (@available(iOS 13.0, tvOS 13.0, *)) {
+		if ([dev supportsFamily:MTLGPUFamilyApple3]) {
+			return 16384;
+		}
+	}
+	return 8192;
+#endif
 }
 
 static CFTypeRef newTexture(CFTypeRef devRef, NSUInteger width, NSUInteger height, MTLPixelFormat format, MTLTextureUsage usage, int mipmapped) {
@@ -589,6 +604,7 @@ func (b *Backend) endCmdBuffer(wait bool) {
 func (b *Backend) Caps() driver.Caps {
 	return driver.Caps{
 		MaxTextureSize: 8192,
+		MaxImageSize:   int(C.maxTextureSize(b.dev)),
 		Features:       driver.FeatureSRGB | driver.FeatureCompute | driver.FeatureFloatRenderTargets,
 	}
 }

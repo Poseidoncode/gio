@@ -131,6 +131,9 @@ func newDirect3D11Device(api driver.Direct3D11) (driver.Device, error) {
 	case featLvl >= d3d11.FEATURE_LEVEL_11_0:
 		b.caps.MaxTextureSize = 16384
 		b.caps.Features |= driver.FeatureCompute
+	case featLvl >= d3d11.FEATURE_LEVEL_10_0:
+		b.caps.MaxTextureSize = 4096
+		b.caps.MaxImageSize = 8192
 	case featLvl >= d3d11.FEATURE_LEVEL_9_3:
 		b.caps.MaxTextureSize = 4096
 	}

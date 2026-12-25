@@ -18,6 +18,8 @@ import (
 	"time"
 	"unsafe"
 
+	"golang.org/x/image/draw"
+
 	"gioui.org/gpu/internal/driver"
 	"gioui.org/internal/byteslice"
 	"gioui.org/internal/f32"
@@ -66,8 +68,10 @@ type renderer struct {
 	intersections packer
 	layers        packer
 	layerFBOs     fboSet
-	batch         batcher
-	images        imageAtlas
+	// maxImageSize is the largest width and height of image textures.
+	maxImageSize int
+	batch        batcher
+	images       imageAtlas
 }
 
 type drawOps struct {
@@ -497,17 +501,35 @@ func (r *renderer) texHandle(cache *textureCache, data imageOpData) driver.Textu
 		minFilter, magFilter = driver.FilterNearest, driver.FilterNearest
 	}
 
+	src := fitImage(data.src, r.maxImageSize, data.filter)
 	handle, err := r.ctx.NewTexture(driver.TextureFormatSRGBA,
-		data.src.Bounds().Dx(), data.src.Bounds().Dy(),
+		src.Bounds().Dx(), src.Bounds().Dy(),
 		minFilter, magFilter,
 		driver.BufferBindingTexture,
 	)
 	if err != nil {
 		panic(err)
 	}
-	driver.UploadImage(handle, image.Pt(0, 0), data.src)
+	driver.UploadImage(handle, image.Pt(0, 0), src)
 	tex.tex = handle
 	return tex.tex
+}
+
+// fitImage returns src, scaled down if its width or height is larger than
+// maxSize. Texture coordinates are relative to the size of the texture, so a
+// scaled image covers the same area.
+func fitImage(src *image.RGBA, maxSize int, filter byte) *image.RGBA {
+	sz := src.Bounds().Size()
+	if sz.X <= maxSize && sz.Y <= maxSize {
+		return src
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, min(sz.X, maxSize), min(sz.Y, maxSize)))
+	scaler := draw.Interpolator(draw.ApproxBiLinear)
+	if filter == filterNearest {
+		scaler = draw.NearestNeighbor
+	}
+	scaler.Scale(dst, dst.Bounds(), src, src.Bounds(), draw.Src, nil)
+	return dst
 }
 
 func (t *texture) release() {
@@ -524,6 +546,7 @@ func newRenderer(ctx driver.Device) *renderer {
 	}
 
 	maxDim := ctx.Caps().MaxTextureSize
+	r.maxImageSize = max(maxDim, ctx.Caps().MaxImageSize)
 	// Large atlas textures cause artifacts due to precision loss in
 	// shaders.
 	if cap := 8192; maxDim > cap {
@@ -876,6 +899,7 @@ func (r *renderer) packLayers(layers []opacityLayer) []opacityLayer {
 		// Only layers of the same depth may be packed together.
 		if l.depth != depth {
 			r.layers.newPage()
+			depth = l.depth
 		}
 		place, ok := r.layers.add(l.clip.Size())
 		if !ok {
@@ -1093,6 +1117,13 @@ loop:
 			var op ops.ClipOp
 			op.Decode(encOp.Data)
 			quads.key.outline = op.Outline
+			if !finite(state.t) {
+				// Clip everything. Don't use the path cache, because a key with
+				// NaN is never found again.
+				d.addClipPath(&state, nil, opKey{}, f32.Rectangle{}, f32.Point{})
+				quads = quadsOp{}
+				continue
+			}
 			bounds := f32.FRect(op.Bounds)
 			trans, off := transformOffset(state.t)
 			if len(quads.aux) > 0 {
@@ -1138,6 +1169,9 @@ loop:
 			state.matType = materialTexture
 			state.image = decodeImageOp(encOp.Data, encOp.Refs)
 		case ops.TypePaint:
+			if !finite(state.t) {
+				continue
+			}
 			// Transform (if needed) the painting rectangle and if so generate a clip path,
 			// for those cases also compute a partialTrans that maps texture coordinates between
 			// the new bounding rectangle and the transformed original paint rectangle.
@@ -1647,6 +1681,15 @@ func (d *drawOps) boundsForTransformedRect(r f32.Rectangle, tr f32.Affine2D) (au
 	ptr = f32.NewAffine2D(sx, P2.X-P1.X, P1.X-sx, sy, P2.Y-P1.Y, P1.Y-sy).Invert()
 
 	return aux, bnd, ptr
+}
+
+// finite reports whether t has no NaN or infinite elements. There is no
+// meaningful way to draw with such a transformation, which may be the result
+// of a division by zero.
+func finite(t f32.Affine2D) bool {
+	sx, hx, ox, hy, sy, oy := t.Elems()
+	// The difference is NaN for both NaN and infinities.
+	return sx-sx == 0 && hx-hx == 0 && ox-ox == 0 && hy-hy == 0 && sy-sy == 0 && oy-oy == 0
 }
 
 // transformOffset a transform into two parts, one which is pure integer offset
